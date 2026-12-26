@@ -1,0 +1,11 @@
+
+cd go-dispatcher/
+go mod init godispatcher
+go mod tidy
+go run .
+
+cd php-control-plane/
+composer install
+
+php -S localhost:18080
+php inbound.php

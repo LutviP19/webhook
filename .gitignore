@@ -1,0 +1,72 @@
+# ==========================================
+# Go (go-dispatcher)
+# ==========================================
+# Compiled binaries & shared libs (FFI / c-shared)
+go-dispatcher/*.exe
+go-dispatcher/*.dll
+go-dispatcher/*.so
+go-dispatcher/*.dylib
+go-dispatcher/*.test
+go-dispatcher/*.out
+go-dispatcher/bin/
+go-dispatcher/coverage.out
+go-dispatcher/coverage.html
+
+# Go workspace / vendor (jika nanti pakai vendor)
+go-dispatcher/vendor/
+go.work.sum
+
+# ==========================================
+# PHP (php-control-plane)
+# ==========================================
+# Composer dependencies (composer.lock tetap di-track)
+php-control-plane/vendor/
+php-control-plane/composer.phar
+
+# Static analysis & refactoring caches
+php-control-plane/.phpstan-cache/
+php-control-plane/phpstan-cache/
+php-control-plane/.rector-cache/
+php-control-plane/rector-cache/
+php-control-plane/.phpunit.result.cache
+
+# ==========================================
+# Environment, Secrets & Local Data
+# ==========================================
+.env
+.env.*
+!.env.example
+SNIP.txt
+DEV.txt
+*.pem
+*.key
+*.crt
+*.p12
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Logs & temporary files
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.swp
+*.swo
+*~
+
+# ==========================================
+# IDE / Editor & OS
+# ==========================================
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db
