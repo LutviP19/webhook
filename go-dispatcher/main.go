@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"time"
 
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -162,6 +163,7 @@ func dispatchWebhook(
 		}
 
 		if audit == nil {
+			log.Println("[audit] disabled (nil)")
 			return
 		}
 
@@ -271,7 +273,7 @@ func main() {
 		DeliveryID:       "01950000-0000-7000-8000-00000000d001",
 		EventID:          "01950000-0000-7000-8000-00000000e001",
 		TenantID:         "01950000-0000-7000-8000-000000000123",
-		EndpointID:       "01950000-0000-7000-8000-000000000e01",
+		EndpointID:       "01950000-0000-7000-8000-000000000f01",
 		TargetURL:        "http://127.0.0.1:18080/webhook-test", // gunakan endpoint lokal saat smoke test
 		PayloadJSON:      []byte(`{"event":"order.paid","amount":150000}`),
 		Timeout:          5 * time.Second,
@@ -286,7 +288,7 @@ func main() {
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
 		db, err := sql.Open("pgx", dsn)
 		if err != nil {
-			log.Fatalf("gagal membuka koneksi postgres: %v", err)
+			log.Fatalf("failed to open postgres connection: %v", err)
 		}
 		defer db.Close()
 

@@ -2,6 +2,8 @@
 cd go-dispatcher/
 go mod init godispatcher
 go mod tidy
+set -a && source .env && set +a
+echo "$DATABASE_URL"
 go run .
 
 cd php-control-plane/
