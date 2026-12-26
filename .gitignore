@@ -48,6 +48,9 @@ DEV.txt
 *.db-journal
 *.db-wal
 *.db-shm
+*.ori
+*.old
+*.dev
 
 # Logs & temporary files
 *.log
