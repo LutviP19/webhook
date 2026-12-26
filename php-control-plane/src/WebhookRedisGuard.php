@@ -12,15 +12,17 @@ final class WebhookRedisGuard
     private string $checkSha;
     private string $recordSha;
     private string $releaseSha;
+    private string $luaDir;
 
     public function __construct(
         private readonly ClientInterface $redis,
         private readonly string $env = 'prod',
-        string $luaDir = __DIR__ . '/../go-dispatcher/redis-lua',
+        string $luaDir = __DIR__ . '/../../go-dispatcher/redis-lua',
     ) {
-        $checkLua   = (string) file_get_contents($luaDir . '/check_dispatch.lua');
-        $recordLua  = (string) file_get_contents($luaDir . '/record_outcome.lua');
-        $releaseLua = (string) file_get_contents($luaDir . '/release_lock.lua');
+        $this->luaDir = normalize_path($luaDir);
+        $checkLua   = (string) file_get_contents($this->luaDir . '/check_dispatch.lua');
+        $recordLua  = (string) file_get_contents($this->luaDir . '/record_outcome.lua');
+        $releaseLua = (string) file_get_contents($this->luaDir . '/release_lock.lua');
 
         $this->checkSha   = (string) $this->redis->script('LOAD', $checkLua);
         $this->recordSha  = (string) $this->redis->script('LOAD', $recordLua);
@@ -28,7 +30,7 @@ final class WebhookRedisGuard
     }
 
     /**
-     * Cegah pemrosesan duplikat event inbound per tenant (TTL dalam detik).
+     * Prevent duplicate processing of inbound events per tenant (TTL in seconds).
      */
     public function claimIdempotency(string $tenantId, string $eventId, int $ttlSeconds = 86400): bool
     {
@@ -49,7 +51,7 @@ final class WebhookRedisGuard
 
         $raw = $this->evalShaWithFallback(
             $this->checkSha,
-            __DIR__ . '/../../redis-lua/check_dispatch.lua',
+            $this->luaDir . '/check_dispatch.lua',
             [$cbKey, $rlKey],
             [$nowMs, (string) $limitRps, (string) $windowSec],
         );
@@ -76,7 +78,7 @@ final class WebhookRedisGuard
 
         $raw = $this->evalShaWithFallback(
             $this->recordSha,
-            __DIR__ . '/../../redis-lua/record_outcome.lua',
+            $this->luaDir . '/record_outcome.lua',
             [$cbKey],
             [
                 $success ? '1' : '0',
@@ -99,7 +101,7 @@ final class WebhookRedisGuard
         $key = sprintf('wh:%s:v1:lock:delivery:%s', $this->env, $deliveryId);
         $raw = $this->evalShaWithFallback(
             $this->releaseSha,
-            __DIR__ . '/../../redis-lua/release_lock.lua',
+            $this->luaDir . '/release_lock.lua',
             [$key],
             [$token],
         );

@@ -6,12 +6,12 @@ A high-performance, scalable webhook system with a hybrid architecture: **PHP Co
 
 ## Brief Architecture
 
--**Control Plane (`php-control-plane/`)**: Receive inbound events, claim idempotency in Redis, save events to PostgreSQL outbox, and manage endpoints & audit logs.
--**Data Plane (`go-dispatcher/`)**: Fetch delivery jobs, acquire delivery locks in Redis, check atomic circuit breakers & rate limits via Lua, execute HTTP requests with per-job timeouts, classify errors, calculate exponential backoff + jitter, and log results to Redis/PostgreSQL.
--**Redis Lua Guards (`go-dispatcher/redis-lua/`)**:
-  -`check_dispatch.lua`: Check circuit breakers (`closed` /`half_open` /`open`) and fixed-window rate limits per endpoint.
-  -`record_outcome.lua`: Records successful/failed sending and opening/closing circuit breakers atomically.
-  -`release_lock.lua`: Releases delivery lock only if `owner_token` matches.
+- **Control Plane (`php-control-plane/`)**: Receive inbound events, claim idempotency in Redis, save events to PostgreSQL outbox, and manage endpoints & audit logs.
+- **Data Plane (`go-dispatcher/`)**: Fetch delivery jobs, acquire delivery locks in Redis, check atomic circuit breakers & rate limits via Lua, execute HTTP requests with per-job timeouts, classify errors, calculate exponential backoff + jitter, and log results to Redis/PostgreSQL.
+- **Redis Lua Guards (`go-dispatcher/redis-lua/`)**:
+  - `check_dispatch.lua`: Check circuit breakers (`closed` /`half_open` /`open`) and fixed-window rate limits per endpoint.
+  - `record_outcome.lua`: Records successful/failed sending and opening/closing circuit breakers atomically.
+  - `release_lock.lua`: Releases delivery lock only if `owner_token` matches.
 
 ---
 
@@ -22,7 +22,10 @@ A high-performance, scalable webhook system with a hybrid architecture: **PHP Co
 ├── .gitignore
 ├── NOTES.txt
 ├── README.md
+├── LICENSE
+├── readme.md
 ├── go-dispatcher
+│   ├── audit_logger.go
 │   ├── delivery_result.go
 │   ├── go.mod
 │   ├── go.sum
@@ -32,11 +35,15 @@ A high-performance, scalable webhook system with a hybrid architecture: **PHP Co
 │       ├── check_dispatch.lua
 │       ├── record_outcome.lua
 │       └── release_lock.lua
-└── php-control-plane
-    ├── composer.json
-    ├── composer.lock
-    ├── inbound.php
-    ├── WebhookRedisGuard.php
-    ├── vendor/
-    └── webhook-test
-        └── index.php
+├── php-control-plane
+│   ├── composer.json
+│   ├── composer.lock
+│   ├── inbound.php
+│   ├── init.php
+│   ├── src
+│   │   ├── Support
+│   │   └── WebhookRedisGuard.php
+│   └── webhook-test
+│       └── index.php
+└── sql
+    └── webhook.sql

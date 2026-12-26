@@ -1,6 +1,8 @@
 {
-    "name": "lutvi/webhook",
+    "name": "lutvip19/webhook",
     "type": "webhook",
+    "description": "Hybrid Webhook System",
+    "keywords": ["webhooks", "events", "queue"],
     "require": {
         "predis/predis": "^3.8"
     },
@@ -16,7 +18,10 @@
     ],
     "autoload": {
         "psr-4": {
-            "App\\": "./"
-        }
+            "App\\": "src/"
+        },
+        "files": [
+            "src/Support/helpers.php"
+        ]
     }
 }

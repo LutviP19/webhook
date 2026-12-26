@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -16,6 +20,8 @@ import (
 
 type DeliveryJob struct {
 	DeliveryID       string
+	EventID          string
+	TenantID         string
 	EndpointID       string
 	TargetURL        string
 	PayloadJSON      []byte
@@ -54,6 +60,7 @@ func dispatchWebhook(
 	ctx context.Context,
 	client *http.Client,
 	guard *Guard,
+	audit *AuditLogger,
 	job DeliveryJob,
 ) (DeliveryResult, error) {
 	now := time.Now()
@@ -76,8 +83,9 @@ func dispatchWebhook(
 		return result, fmt.Errorf("lock error: %w", err)
 	}
 	if !locked {
-		result.Status = StatusQueued
 		code := "LOCK_CONTENTION"
+		result.Status = StatusQueued
+		result.AttemptCount = job.AttemptCount
 		result.ErrorCode = &code
 		result.NextAttemptAt = now.Add(3 * time.Second)
 		return result, nil
@@ -98,20 +106,21 @@ func dispatchWebhook(
 	}
 
 	if !decision.Allowed {
-		result.Status = StatusRetrying
-		result.CircuitState = decision.Reason
 		retryDelay := time.Duration(decision.Value) * time.Millisecond
 		if retryDelay < time.Second {
 			retryDelay = time.Second
 		}
-		// Jangan hitung penundaan rate-limit/CB sebagai kegagalan attempt pengiriman
-		result.AttemptCount = job.AttemptCount
-		result.NextAttemptAt = now.Add(retryDelay)
+
 		code := "RATE_LIMITED"
 		if decision.Reason == "circuit_open" {
 			code = "CIRCUIT_OPEN"
 		}
+
+		result.Status = StatusRetrying
+		result.AttemptCount = job.AttemptCount // jangan hanguskan kuota retry saat diblokir guard
+		result.CircuitState = decision.Reason
 		result.ErrorCode = &code
+		result.NextAttemptAt = now.Add(retryDelay)
 		return result, nil
 	}
 
@@ -127,66 +136,124 @@ func dispatchWebhook(
 		code := "INVALID_REQUEST"
 		result.Status = StatusFailedDLQ
 		result.ErrorCode = &code
+		result.NextAttemptAt = now
 		return result, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Webhook-Delivery-Id", job.DeliveryID)
 
+	recordOutcomeAndAudit := func(success bool, errCode string, durationMs int64, action string) {
+		prevCBState := result.CircuitState
+
+		if shouldTripCircuitBreaker(result.HTTPStatus, errCode) || success {
+			cbStatus, failures, cbErr := guard.RecordOutcome(
+				ctx,
+				job.EndpointID,
+				success,
+				job.FailureThreshold,
+				job.Cooldown,
+			)
+			if cbErr != nil {
+				log.Printf("[warn] gagal record outcome endpoint=%s: %v", job.EndpointID, cbErr)
+			} else {
+				result.CircuitState = cbStatus
+				result.CircuitFailure = failures
+			}
+		}
+
+		if audit == nil {
+			return
+		}
+
+		audit.Enqueue(AuditEntry{
+			TenantID:   job.TenantID,
+			EventID:    job.EventID,
+			DeliveryID: job.DeliveryID,
+			EndpointID: job.EndpointID,
+			Action:     action,
+			HTTPStatus: result.HTTPStatus,
+			ErrorCode:  result.ErrorCode,
+			DurationMs: durationMs,
+			Metadata: map[string]any{
+				"attempt":         result.AttemptCount,
+				"circuit_state":   result.CircuitState,
+				"circuit_failure": result.CircuitFailure,
+				"source":          "go-dispatcher",
+			},
+			OccurredAt: time.Now().UTC(),
+		})
+
+		if result.CircuitState == "open" && prevCBState != "open" {
+			audit.Enqueue(AuditEntry{
+				TenantID:   job.TenantID,
+				EventID:    job.EventID,
+				DeliveryID: job.DeliveryID,
+				EndpointID: job.EndpointID,
+				Action:     "circuit.opened",
+				HTTPStatus: result.HTTPStatus,
+				ErrorCode:  result.ErrorCode,
+				DurationMs: durationMs,
+				Metadata: map[string]any{
+					"failures":    result.CircuitFailure,
+					"cooldown_ms": job.Cooldown.Milliseconds(),
+					"source":      "go-dispatcher",
+				},
+				OccurredAt: time.Now().UTC(),
+			})
+		}
+	}
+
+	httpStart := time.Now()
 	resp, err := client.Do(req)
-	var errCode string
-	var success bool
+	durationMs := time.Since(httpStart).Milliseconds()
 
 	if err != nil {
-		errCode = classifyNetworkError(err)
+		errCode := classifyNetworkError(err)
 		result.ErrorCode = &errCode
-	} else {
-		_ = resp.Body.Close()
-		statusCode := resp.StatusCode
-		result.HTTPStatus = ptrInt(statusCode)
 
-		if statusCode >= 200 && statusCode < 300 {
-			success = true
+		action := "delivery.failed_dlq"
+		if isRetryable(nil, errCode) && nextAttempt <= job.MaxRetries {
+			result.Status = StatusRetrying
+			result.NextAttemptAt = now.Add(computeBackoffWithJitter(nextAttempt, 3*time.Second, 15*time.Minute))
+			action = "delivery.retrying"
 		} else {
-			errCode = fmt.Sprintf("HTTP_%d", statusCode)
-			result.ErrorCode = &errCode
+			result.Status = StatusFailedDLQ
+			result.NextAttemptAt = now
 		}
+
+		recordOutcomeAndAudit(false, errCode, durationMs, action)
+		return result, err
 	}
 
-	if shouldTripCircuitBreaker(result.HTTPStatus, errCode) || success {
-		cbStatus, failures, cbErr := guard.RecordOutcome(
-			ctx,
-			job.EndpointID,
-			success,
-			job.FailureThreshold,
-			job.Cooldown,
-		)
-		if cbErr != nil {
-			log.Printf("[warn] gagal record outcome endpoint=%s: %v", job.EndpointID, cbErr)
-		} else {
-			result.CircuitState = cbStatus
-			result.CircuitFailure = failures
-		}
-	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 
-	if success {
+	statusCode := resp.StatusCode
+	result.HTTPStatus = ptrInt(statusCode)
+
+	if statusCode >= 200 && statusCode < 300 {
 		result.Status = StatusDelivered
 		result.ErrorCode = nil
 		result.NextAttemptAt = now
+		recordOutcomeAndAudit(true, "", durationMs, "delivery.delivered")
 		return result, nil
 	}
 
+	errCode := fmt.Sprintf("HTTP_%d", statusCode)
+	result.ErrorCode = &errCode
+
+	action := "delivery.failed_dlq"
 	if isRetryable(result.HTTPStatus, errCode) && nextAttempt <= job.MaxRetries {
 		result.Status = StatusRetrying
 		result.NextAttemptAt = now.Add(computeBackoffWithJitter(nextAttempt, 3*time.Second, 15*time.Minute))
+		action = "delivery.retrying"
 	} else {
 		result.Status = StatusFailedDLQ
 		result.NextAttemptAt = now
 	}
 
-	if err != nil {
-		return result, err
-	}
-	return result, fmt.Errorf("delivery failed with status %d", *result.HTTPStatus)
+	recordOutcomeAndAudit(false, errCode, durationMs, action)
+	return result, fmt.Errorf("delivery failed with status %d", statusCode)
 }
 
 func main() {
@@ -201,8 +268,10 @@ func main() {
 
 	ctx := context.Background()
 	job := DeliveryJob{
-		DeliveryID:       "dlv_019b5a00-0000-7000-8000-000000000001",
-		EndpointID:       "endpoint_456",
+		DeliveryID:       "01950000-0000-7000-8000-00000000d001",
+		EventID:          "01950000-0000-7000-8000-00000000e001",
+		TenantID:         "01950000-0000-7000-8000-000000000123",
+		EndpointID:       "01950000-0000-7000-8000-000000000e01",
 		TargetURL:        "http://127.0.0.1:18080/webhook-test", // gunakan endpoint lokal saat smoke test
 		PayloadJSON:      []byte(`{"event":"order.paid","amount":150000}`),
 		Timeout:          5 * time.Second,
@@ -213,25 +282,48 @@ func main() {
 		Cooldown:         30 * time.Second,
 	}
 
-	res, err := dispatchWebhook(ctx, httpClient, guard, job)
-	httpCode := 0
-	if res.HTTPStatus != nil {
-		httpCode = *res.HTTPStatus
+	var audit *AuditLogger
+	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+		db, err := sql.Open("pgx", dsn)
+		if err != nil {
+			log.Fatalf("gagal membuka koneksi postgres: %v", err)
+		}
+		defer db.Close()
+
+		audit = NewAuditLogger(db, 4096, 100, 250*time.Millisecond)
+		defer audit.Close(5 * time.Second)
 	}
-	errCode := ""
-	if res.ErrorCode != nil {
+
+	res, err := dispatchWebhook(ctx, httpClient, guard, audit, job)
+	httpCode := "none"
+	if res.HTTPStatus != nil {
+		httpCode = strconv.Itoa(*res.HTTPStatus)
+	}
+
+	errCode := "none"
+	if res.ErrorCode != nil && *res.ErrorCode != "" {
 		errCode = *res.ErrorCode
 	}
 
+	cbState := res.CircuitState
+	if cbState == "" {
+		cbState = "unknown"
+	}
+
+	nextAttempt := "none"
+	if !res.NextAttemptAt.IsZero() {
+		nextAttempt = res.NextAttemptAt.Format(time.RFC3339)
+	}
+
 	log.Printf(
-		"[result] delivery=%s status=%s attempt=%d http=%d err_code=%s next_attempt=%s cb=%s(%d) err=%v",
+		"[result] delivery=%s status=%s attempt=%d http=%s err_code=%s next_attempt=%s cb=%s(%d) err=%v",
 		res.DeliveryID,
 		res.Status,
 		res.AttemptCount,
 		httpCode,
 		errCode,
-		res.NextAttemptAt.Format(time.RFC3339),
-		res.CircuitState,
+		nextAttempt,
+		cbState,
 		res.CircuitFailure,
 		err,
 	)
