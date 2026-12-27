@@ -16,6 +16,16 @@ if not now_ms or not failure_threshold or not cooldown_ms or not ttl_sec or ttl_
     return redis.error_reply('invalid arguments for record_outcome')
 end
 
+if failure_threshold < 1 then
+  failure_threshold = 1
+end
+if cooldown_ms < 0 then
+  cooldown_ms = 0
+end
+if ttl_sec < 1 then
+  ttl_sec = 3600
+end
+
 if is_success then
     redis.call('HSET', cb_key,
         'status', 'closed',

@@ -99,6 +99,16 @@ func (g *Guard) RecordOutcome(
 		okFlag = "1"
 	}
 
+	cooldownMs := cooldown.Milliseconds()
+	if cooldownMs < 0 {
+		cooldownMs = 0
+	}
+
+	ttlSec := int64(3600)
+	if minTTL := (cooldownMs / 1000) + 60; minTTL > ttlSec {
+		ttlSec = minTTL
+	}
+
 	res, err := g.recordScript.Run(
 		ctx,
 		g.rdb,
@@ -106,21 +116,33 @@ func (g *Guard) RecordOutcome(
 		okFlag,
 		nowMs,
 		failureThreshold,
-		cooldown.Milliseconds(),
-		3600,
+		cooldownMs,
+		ttlSec,
 	).Result()
 	if err != nil {
 		return "", 0, err
 	}
 
-	arr, ok := res.([]any)
-	if !ok || len(arr) < 2 {
+	items, ok := res.([]any)
+	if !ok || len(items) < 2 {
 		return "", 0, fmt.Errorf("unexpected lua result: %#v", res)
 	}
 
-	status, _ = arr[0].(string)
-	failures, _ = toInt64(arr[1])
-	return status, failures, nil
+	state, _ := items[0].(string)
+	switch v := items[1].(type) {
+	case int64:
+		failures = v
+	case string:
+		n, convErr := strconv.ParseInt(v, 10, 64)
+		if convErr != nil {
+			return "", 0, fmt.Errorf("invalid failures count %q: %w", v, convErr)
+		}
+		failures = n
+	default:
+		return "", 0, fmt.Errorf("unexpected failures type: %T", items[1])
+	}
+
+	return state, failures, nil
 }
 
 func (g *Guard) AcquireDeliveryLock(ctx context.Context, deliveryID, token string, ttl time.Duration) (bool, error) {
