@@ -6,6 +6,25 @@ set -a && source .env && set +a
 echo "$DATABASE_URL"
 go run .
 
+# 1. Via CLI flags
+go run . \
+  -delivery-id="01950000-0000-7000-8000-00000000d002" \
+  -target-url="http://127.0.0.1:18080/webhook-test" \
+  -payload-json='{"event":"order.paid","amount":250000}' \
+  -timeout=5s \
+  -max-retries=8 \
+  -rate-limit-rps=50 \
+  -failure-threshold=5 \
+  -cooldown=30s
+
+# 2. Via file JSON
+go run . -job-file=./dummy/job.json -allow-http=true
+# HTTPS mode:
+go run . -job-file=./dummy/job.json -allow-http=false
+
+# 3. Override json with CLI:
+go run . -job-file=./dummy/job.json -delivery-id="01950000-0000-7000-8000-00000000d002" -timeout=10s
+
 Unit-test:
 ----------
 go test .
