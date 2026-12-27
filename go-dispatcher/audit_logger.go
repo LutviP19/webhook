@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"log"
+	"strings"
 	"sync"
 	"time"
 )
@@ -15,9 +16,11 @@ type AuditEntry struct {
 	DeliveryID string
 	EndpointID string
 	Action     string // e.g. delivery.delivered, delivery.retrying, delivery.failed_dlq, circuit.opened
+	Status     *string
 	HTTPStatus *int
 	ErrorCode  *string
 	DurationMs int64
+	Detail     *string
 	Metadata   map[string]any
 	OccurredAt time.Time
 }
@@ -54,6 +57,14 @@ func NewAuditLogger(db *sql.DB, queueSize, batchSize int, flushInterval time.Dur
 	al.wg.Add(1)
 	go al.run()
 	return al
+}
+
+func nullableUUID(val string) any {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return nil
+	}
+	return trimmed
 }
 
 func (al *AuditLogger) Enqueue(entry AuditEntry) {
@@ -182,10 +193,10 @@ func (al *AuditLogger) insertBatch(ctx context.Context, batch []AuditEntry) erro
 
 		if _, err := stmt.ExecContext(
 			ctx,
-			e.TenantID,
-			e.EventID,
-			e.DeliveryID,
-			e.EndpointID,
+			nullableUUID(e.TenantID),
+			nullableUUID(e.EventID),
+			nullableUUID(e.DeliveryID),
+			nullableUUID(e.EndpointID),
 			e.Action,
 			httpStatus,
 			errCode,
@@ -196,5 +207,11 @@ func (al *AuditLogger) insertBatch(ctx context.Context, batch []AuditEntry) erro
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	log.Printf("[audit] flushed %d rows", len(batch))
+	return nil
+
+	// return tx.Commit()
 }

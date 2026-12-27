@@ -1,662 +1,207 @@
---
--- PostgreSQL database dump
---
+-- ============================================================================
+-- 1. EXTENSIONS & HELPER FUNCTIONS
+-- ============================================================================
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
--- Dumped from database version 16.14
--- Dumped by pg_dump version 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1)
-
--- Started on 2026-12-26 22:34:00 WIB
-
-SET statement_timeout = 0;
-SET lock_timeout = 0;
-SET idle_in_transaction_session_timeout = 0;
-SET transaction_timeout = 0;
-SET client_encoding = 'UTF8';
-SET standard_conforming_strings = on;
-SELECT pg_catalog.set_config('search_path', '', false);
-SET check_function_bodies = false;
-SET xmloption = content;
-SET client_min_messages = warning;
-SET row_security = off;
-
---
--- TOC entry 5 (class 2615 OID 2200)
--- Name: public; Type: SCHEMA; Schema: -; Owner: pg_database_owner
---
-
-CREATE SCHEMA public;
-
-
-ALTER SCHEMA public OWNER TO pg_database_owner;
-
---
--- TOC entry 3597 (class 0 OID 0)
--- Dependencies: 5
--- Name: SCHEMA public; Type: COMMENT; Schema: -; Owner: pg_database_owner
---
-
-COMMENT ON SCHEMA public IS 'standard public schema';
-
-
---
--- TOC entry 888 (class 1247 OID 36094)
--- Name: webhook_delivery_status; Type: TYPE; Schema: public; Owner: postgres
---
-
-CREATE TYPE public.webhook_delivery_status AS ENUM (
-    'queued',
-    'retrying',
-    'delivered',
-    'failed_dlq'
-);
-
-
-ALTER TYPE public.webhook_delivery_status OWNER TO postgres;
-
---
--- TOC entry 885 (class 1247 OID 36087)
--- Name: webhook_endpoint_status; Type: TYPE; Schema: public; Owner: postgres
---
-
-CREATE TYPE public.webhook_endpoint_status AS ENUM (
-    'active',
-    'paused',
-    'circuit_open'
-);
-
-
-ALTER TYPE public.webhook_endpoint_status OWNER TO postgres;
-
---
--- TOC entry 260 (class 1255 OID 36186)
--- Name: create_webhook_audit_partition(date); Type: FUNCTION; Schema: public; Owner: postgres
---
-
-CREATE FUNCTION public.create_webhook_audit_partition(p_month date) RETURNS text
-    LANGUAGE plpgsql
-    AS $$
-DECLARE
-    v_start   TIMESTAMPTZ := date_trunc('month', p_month)::timestamptz;
-    v_end     TIMESTAMPTZ := (date_trunc('month', p_month) + INTERVAL '1 month')::timestamptz;
-    v_name    TEXT := format('webhook_audit_logs_%s', to_char(p_month, 'YYYY_MM'));
-    v_sql     TEXT;
-BEGIN
-    IF to_regclass(format('public.%I', v_name)) IS NULL THEN
-        v_sql := format(
-            'CREATE TABLE %I PARTITION OF webhook_audit_logs FOR VALUES FROM (%L) TO (%L);',
-            v_name, v_start, v_end
-        );
-        EXECUTE v_sql;
-    END IF;
-    RETURN v_name;
-END;
-$$;
-
-
-ALTER FUNCTION public.create_webhook_audit_partition(p_month date) OWNER TO postgres;
-
---
--- TOC entry 259 (class 1255 OID 36103)
--- Name: set_updated_at(); Type: FUNCTION; Schema: public; Owner: postgres
---
-
-CREATE FUNCTION public.set_updated_at() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
+CREATE OR REPLACE FUNCTION public.set_updated_at()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
 BEGIN
     NEW.updated_at = NOW();
     RETURN NEW;
 END;
 $$;
 
-
-ALTER FUNCTION public.set_updated_at() OWNER TO postgres;
-
-SET default_tablespace = '';
-
---
--- TOC entry 220 (class 1259 OID 36158)
--- Name: webhook_audit_logs; Type: TABLE; Schema: public; Owner: postgres
---
-
-CREATE TABLE public.webhook_audit_logs (
-    id bigint NOT NULL,
-    tenant_id uuid NOT NULL,
-    actor_user_id uuid,
-    action character varying(64),
-    target_type character varying(64),
-    target_id character varying(128),
-    diff_masked_json jsonb DEFAULT '{}'::jsonb,
-    ip_address inet,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    audit_id uuid DEFAULT gen_random_uuid() NOT NULL,
-    event_id uuid NOT NULL,
-    delivery_id uuid,
-    endpoint_id uuid,
-    http_status smallint,
-    error_code character varying(64),
-    metadata_json jsonb DEFAULT '{}'::jsonb NOT NULL,
-    occurred_at timestamp with time zone DEFAULT now() NOT NULL
-)
-PARTITION BY RANGE (created_at);
-
-
-ALTER TABLE public.webhook_audit_logs OWNER TO postgres;
-
-SET default_table_access_method = heap;
-
---
--- TOC entry 222 (class 1259 OID 36187)
--- Name: webhook_audit_logs_2027_01; Type: TABLE; Schema: public; Owner: postgres
---
-
-CREATE TABLE public.webhook_audit_logs_2027_01 (
-    id bigint NOT NULL,
-    tenant_id uuid NOT NULL,
-    actor_user_id uuid,
-    action character varying(64),
-    target_type character varying(64),
-    target_id character varying(128),
-    diff_masked_json jsonb DEFAULT '{}'::jsonb,
-    ip_address inet,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    audit_id uuid DEFAULT gen_random_uuid() NOT NULL,
-    event_id uuid NOT NULL,
-    delivery_id uuid,
-    endpoint_id uuid,
-    http_status smallint,
-    error_code character varying(64),
-    metadata_json jsonb DEFAULT '{}'::jsonb NOT NULL,
-    occurred_at timestamp with time zone DEFAULT now() NOT NULL
+-- ============================================================================
+-- 2. TENANTS
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.tenants (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    slug            VARCHAR(120) NOT NULL UNIQUE,
+    name            VARCHAR(255) NOT NULL,
+    status          VARCHAR(32)  NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'suspended', 'archived')),
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
+DROP TRIGGER IF EXISTS trg_tenants_updated_at ON public.tenants;
+CREATE TRIGGER trg_tenants_updated_at
+BEFORE UPDATE ON public.tenants
+FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
-ALTER TABLE public.webhook_audit_logs_2027_01 OWNER TO postgres;
-
---
--- TOC entry 221 (class 1259 OID 36165)
--- Name: webhook_audit_logs_default; Type: TABLE; Schema: public; Owner: postgres
---
-
-CREATE TABLE public.webhook_audit_logs_default (
-    id bigint NOT NULL,
-    tenant_id uuid NOT NULL,
-    actor_user_id uuid,
-    action character varying(64),
-    target_type character varying(64),
-    target_id character varying(128),
-    diff_masked_json jsonb DEFAULT '{}'::jsonb,
-    ip_address inet,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    audit_id uuid DEFAULT gen_random_uuid() NOT NULL,
-    event_id uuid NOT NULL,
-    delivery_id uuid,
-    endpoint_id uuid,
-    http_status smallint,
-    error_code character varying(64),
-    metadata_json jsonb DEFAULT '{}'::jsonb NOT NULL,
-    occurred_at timestamp with time zone DEFAULT now() NOT NULL
+-- ============================================================================
+-- 3. WEBHOOK ENDPOINTS (Target & Circuit Breaker Config)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.webhook_endpoints (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id           UUID         NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE,
+    target_url          TEXT         NOT NULL,
+    status              VARCHAR(32)  NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active', 'paused', 'disabled')),
+    signing_secret      TEXT         NOT NULL,
+    timeout_ms          INTEGER      NOT NULL DEFAULT 10000 CHECK (timeout_ms >= 100),
+    max_retries         INTEGER      NOT NULL DEFAULT 5     CHECK (max_retries >= 0),
+    rate_limit_rps      INTEGER      NOT NULL DEFAULT 20    CHECK (rate_limit_rps >= 1),
+    failure_threshold   INTEGER      NOT NULL DEFAULT 5     CHECK (failure_threshold >= 1),
+    cooldown_ms         INTEGER      NOT NULL DEFAULT 30000 CHECK (cooldown_ms >= 1000),
+    circuit_state       VARCHAR(24)  NOT NULL DEFAULT 'closed'
+                        CHECK (circuit_state IN ('closed', 'open', 'half_open')),
+    consecutive_failures INTEGER     NOT NULL DEFAULT 0     CHECK (consecutive_failures >= 0),
+    circuit_opened_at   TIMESTAMPTZ  NULL,
+    circuit_open_until  TIMESTAMPTZ  NULL,
+    headers_json        JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
+CREATE INDEX IF NOT EXISTS idx_endpoints_tenant_status
+    ON public.webhook_endpoints (tenant_id, status);
 
-ALTER TABLE public.webhook_audit_logs_default OWNER TO postgres;
+CREATE INDEX IF NOT EXISTS idx_endpoints_circuit_state
+    ON public.webhook_endpoints (circuit_state, circuit_open_until);
 
---
--- TOC entry 219 (class 1259 OID 36157)
--- Name: webhook_audit_logs_id_seq; Type: SEQUENCE; Schema: public; Owner: postgres
---
+DROP TRIGGER IF EXISTS trg_endpoints_updated_at ON public.webhook_endpoints;
+CREATE TRIGGER trg_endpoints_updated_at
+BEFORE UPDATE ON public.webhook_endpoints
+FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
-ALTER TABLE public.webhook_audit_logs ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
-    SEQUENCE NAME public.webhook_audit_logs_id_seq
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1
+-- ============================================================================
+-- 4. WEBHOOK OUTBOX EVENTS (Ingestion & Idempotency Source of Truth)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.webhook_outbox_events (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id           UUID         NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE,
+    idempotency_key     VARCHAR(255) NOT NULL,
+    external_event_id   VARCHAR(255) NULL,
+    event_type          VARCHAR(150) NOT NULL,
+    payload_json        JSONB        NOT NULL,
+    headers_json        JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    occurred_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    published_at        TIMESTAMPTZ  NULL,
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT uq_outbox_tenant_idempotency UNIQUE (tenant_id, idempotency_key)
 );
 
+CREATE INDEX IF NOT EXISTS idx_outbox_tenant_occurred
+    ON public.webhook_outbox_events (tenant_id, occurred_at DESC);
 
---
--- TOC entry 218 (class 1259 OID 36132)
--- Name: webhook_deliveries; Type: TABLE; Schema: public; Owner: postgres
---
+CREATE INDEX IF NOT EXISTS idx_outbox_unpublished
+    ON public.webhook_outbox_events (created_at)
+    WHERE published_at IS NULL;
 
-CREATE TABLE public.webhook_deliveries (
-    delivery_id uuid NOT NULL,
-    event_id uuid NOT NULL,
-    endpoint_id uuid NOT NULL,
-    tenant_id uuid NOT NULL,
-    status public.webhook_delivery_status DEFAULT 'queued'::public.webhook_delivery_status NOT NULL,
-    attempt_count integer DEFAULT 0 NOT NULL,
-    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
-    last_http_status smallint,
-    last_error_code character varying(64),
-    locked_at timestamp with time zone,
-    locked_by character varying(128),
-    delivered_at timestamp with time zone,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT webhook_deliveries_attempt_count_check CHECK ((attempt_count >= 0))
-)
-WITH (fillfactor='80', autovacuum_vacuum_scale_factor='0.01', autovacuum_analyze_scale_factor='0.005');
+-- ============================================================================
+-- 5. WEBHOOK DELIVERIES (Per-Endpoint Dispatch Queue & State Machine)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.webhook_deliveries (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id           UUID         NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE,
+    event_id            UUID         NOT NULL REFERENCES public.webhook_outbox_events(id) ON DELETE CASCADE,
+    endpoint_id         UUID         NOT NULL REFERENCES public.webhook_endpoints(id) ON DELETE CASCADE,
+    status              VARCHAR(32)  NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'processing', 'retrying', 'delivered', 'failed_dlq', 'cancelled')),
+    attempt_count       INTEGER      NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    max_retries         INTEGER      NOT NULL DEFAULT 5 CHECK (max_retries >= 0),
+    next_attempt_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    locked_by           VARCHAR(128) NULL,
+    locked_until        TIMESTAMPTZ  NULL,
+    last_http_status    SMALLINT     NULL,
+    last_error_code     VARCHAR(64)  NULL,
+    last_error_message  TEXT         NULL,
+    response_body_excerpt TEXT       NULL,
+    delivered_at        TIMESTAMPTZ  NULL,
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
 
-
-ALTER TABLE public.webhook_deliveries OWNER TO postgres;
-
---
--- TOC entry 216 (class 1259 OID 36104)
--- Name: webhook_endpoints; Type: TABLE; Schema: public; Owner: postgres
---
-
-CREATE TABLE public.webhook_endpoints (
-    id uuid DEFAULT gen_random_uuid() NOT NULL,
-    tenant_id uuid NOT NULL,
-    url text,
-    status public.webhook_endpoint_status DEFAULT 'active'::public.webhook_endpoint_status NOT NULL,
-    secret_current_enc bytea,
-    secret_current_hash text,
-    secret_prev_enc bytea,
-    secret_prev_expires_at timestamp with time zone,
-    timeout_ms integer DEFAULT 5000 NOT NULL,
-    max_retries smallint DEFAULT 8 NOT NULL,
-    rate_limit_rps integer DEFAULT 50 NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    target_url text,
-    signing_secret text,
-    failure_threshold integer DEFAULT 5 NOT NULL,
-    cooldown_ms integer DEFAULT 30000 NOT NULL,
-    CONSTRAINT chk_secret_prev_expiry CHECK (((secret_prev_enc IS NULL) OR (secret_prev_expires_at IS NOT NULL))),
-    CONSTRAINT chk_webhook_endpoints_url_scheme CHECK ((url ~* '^https://'::text)),
-    CONSTRAINT webhook_endpoints_max_retries_check CHECK (((max_retries >= 0) AND (max_retries <= 50))),
-    CONSTRAINT webhook_endpoints_rate_limit_rps_check CHECK (((rate_limit_rps >= 1) AND (rate_limit_rps <= 100000))),
-    CONSTRAINT webhook_endpoints_timeout_ms_check CHECK (((timeout_ms >= 100) AND (timeout_ms <= 60000)))
+    CONSTRAINT uq_delivery_event_endpoint UNIQUE (event_id, endpoint_id)
 );
 
+-- Index utama untuk polling Go dispatcher (SKIP LOCKED / due jobs)
+CREATE INDEX IF NOT EXISTS idx_deliveries_due_poll
+    ON public.webhook_deliveries (next_attempt_at, created_at)
+    WHERE status IN ('pending', 'retrying');
 
-ALTER TABLE public.webhook_endpoints OWNER TO postgres;
+CREATE INDEX IF NOT EXISTS idx_deliveries_tenant_status
+    ON public.webhook_deliveries (tenant_id, status, updated_at DESC);
 
---
--- TOC entry 217 (class 1259 OID 36123)
--- Name: webhook_outbox_events; Type: TABLE; Schema: public; Owner: postgres
---
+CREATE INDEX IF NOT EXISTS idx_deliveries_endpoint_status
+    ON public.webhook_deliveries (endpoint_id, status);
 
-CREATE TABLE public.webhook_outbox_events (
-    event_id uuid NOT NULL,
-    tenant_id uuid NOT NULL,
-    event_type character varying(128) NOT NULL,
-    payload_json jsonb NOT NULL,
-    occurred_at timestamp with time zone DEFAULT now() NOT NULL,
-    published_at timestamp with time zone,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+DROP TRIGGER IF EXISTS trg_deliveries_updated_at ON public.webhook_deliveries;
+CREATE TRIGGER trg_deliveries_updated_at
+BEFORE UPDATE ON public.webhook_deliveries
+FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+-- ============================================================================
+-- 6. WEBHOOK DELIVERY ATTEMPTS (Opsional: histori detail tiap percobaan HTTP)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.webhook_delivery_attempts (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    delivery_id         UUID         NOT NULL REFERENCES public.webhook_deliveries(id) ON DELETE CASCADE,
+    attempt_number      INTEGER      NOT NULL CHECK (attempt_number >= 1),
+    request_headers_json JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    http_status         SMALLINT     NULL,
+    error_code          VARCHAR(64)  NULL,
+    error_message       TEXT         NULL,
+    latency_ms          INTEGER      NULL CHECK (latency_ms >= 0),
+    started_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    finished_at         TIMESTAMPTZ  NULL,
+
+    CONSTRAINT uq_attempt_delivery_num UNIQUE (delivery_id, attempt_number)
 );
 
-
-ALTER TABLE public.webhook_outbox_events OWNER TO postgres;
-
---
--- TOC entry 3367 (class 0 OID 0)
--- Name: webhook_audit_logs_2027_01; Type: TABLE ATTACH; Schema: public; Owner: postgres
---
-
-ALTER TABLE ONLY public.webhook_audit_logs ATTACH PARTITION public.webhook_audit_logs_2027_01 FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2027-02-01 00:00:00+00');
-
-
---
--- TOC entry 3366 (class 0 OID 0)
--- Name: webhook_audit_logs_default; Type: TABLE ATTACH; Schema: public; Owner: postgres
---
-
-ALTER TABLE ONLY public.webhook_audit_logs ATTACH PARTITION public.webhook_audit_logs_default DEFAULT;
-
-
---
--- TOC entry 3591 (class 0 OID 36187)
--- Dependencies: 222
--- Data for Name: webhook_audit_logs_2027_01; Type: TABLE DATA; Schema: public; Owner: postgres
---
-
-COPY public.webhook_audit_logs_2027_01 (id, tenant_id, actor_user_id, action, target_type, target_id, diff_masked_json, ip_address, created_at, audit_id, event_id, delivery_id, endpoint_id, http_status, error_code, metadata_json, occurred_at) FROM stdin;
-\.
-
-
---
--- TOC entry 3590 (class 0 OID 36165)
--- Dependencies: 221
--- Data for Name: webhook_audit_logs_default; Type: TABLE DATA; Schema: public; Owner: postgres
---
-
-COPY public.webhook_audit_logs_default (id, tenant_id, actor_user_id, action, target_type, target_id, diff_masked_json, ip_address, created_at, audit_id, event_id, delivery_id, endpoint_id, http_status, error_code, metadata_json, occurred_at) FROM stdin;
-2	01950000-0000-7000-8000-000000000123	\N	endpoint.seeded	\N	\N	{}	\N	2026-12-26 08:24:39.496278+00	3705f8af-ab1a-741e-bf00-99b239b81c78	01950000-0000-7000-8000-000000000123	\N	01950000-0000-7000-8000-000000000e01	\N	\N	{"source": "seed_endpoints.php", "tenant_id": "01950000-0000-7000-8000-000000000123", "target_url": "http://127.0.0.1:18080/webhook-test"}	2026-12-26 08:24:39.496278+00
-3	01950000-0000-7000-8000-000000000123	\N	delivery.retrying	\N	\N	{}	\N	2026-12-26 09:38:12.920987+00	0cee9583-79a6-4c10-9404-ed270644afc7	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	500	HTTP_500	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 4, "circuit_state": "open", "circuit_failure": 8}	2026-12-26 09:38:12.896811+00
-4	01950000-0000-7000-8000-000000000123	\N	circuit.opened	\N	\N	{}	\N	2026-12-26 09:38:12.920987+00	8a028aff-a3d2-48c2-bc07-56e550559671	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	500	HTTP_500	{"source": "go-dispatcher", "failures": 8, "cooldown_ms": 30000, "duration_ms": 4}	2026-12-26 09:38:12.896829+00
-5	01950000-0000-7000-8000-000000000123	\N	delivery.retrying	\N	\N	{}	\N	2026-12-26 09:39:52.725547+00	fda636cc-2139-43b6-a014-4875b5faf1b3	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	500	HTTP_500	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 2, "circuit_state": "open", "circuit_failure": 9}	2026-12-26 09:39:52.704033+00
-6	01950000-0000-7000-8000-000000000123	\N	circuit.opened	\N	\N	{}	\N	2026-12-26 09:39:52.725547+00	9192ef24-73b8-4275-bbf4-862f875470b0	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	500	HTTP_500	{"source": "go-dispatcher", "failures": 9, "cooldown_ms": 30000, "duration_ms": 2}	2026-12-26 09:39:52.704042+00
-7	01950000-0000-7000-8000-000000000123	\N	delivery.retrying	\N	\N	{}	\N	2026-12-26 09:40:32.383232+00	ca26c48f-cc16-415c-a485-46b84693b870	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	500	HTTP_500	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 2, "circuit_state": "open", "circuit_failure": 10}	2026-12-26 09:40:32.364206+00
-8	01950000-0000-7000-8000-000000000123	\N	circuit.opened	\N	\N	{}	\N	2026-12-26 09:40:32.383232+00	eb275683-09ab-4c4b-92a6-8416f90b95c0	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	500	HTTP_500	{"source": "go-dispatcher", "failures": 10, "cooldown_ms": 30000, "duration_ms": 2}	2026-12-26 09:40:32.364212+00
-9	01950000-0000-7000-8000-000000000123	\N	delivery.retrying	\N	\N	{}	\N	2026-12-26 09:41:25.214379+00	02658bb2-d2e4-48e0-a6bb-08bfbd2ac88e	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	500	HTTP_500	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 4, "circuit_state": "open", "circuit_failure": 11}	2026-12-26 09:41:25.192359+00
-10	01950000-0000-7000-8000-000000000123	\N	circuit.opened	\N	\N	{}	\N	2026-12-26 09:41:25.214379+00	d2f68dab-a9eb-4821-bc7e-1dedbe310aa3	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	500	HTTP_500	{"source": "go-dispatcher", "failures": 11, "cooldown_ms": 30000, "duration_ms": 4}	2026-12-26 09:41:25.192366+00
-11	01950000-0000-7000-8000-000000000123	\N	delivery.retrying	\N	\N	{}	\N	2026-12-26 09:42:14.773797+00	18ae87ab-3e08-449c-b7de-eb9e9470353b	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	500	HTTP_500	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 1, "circuit_state": "open", "circuit_failure": 12}	2026-12-26 09:42:14.755947+00
-12	01950000-0000-7000-8000-000000000123	\N	circuit.opened	\N	\N	{}	\N	2026-12-26 09:42:14.773797+00	d453866e-3dec-4bcb-adb7-deb8ecbf5a1a	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	500	HTTP_500	{"source": "go-dispatcher", "failures": 12, "cooldown_ms": 30000, "duration_ms": 1}	2026-12-26 09:42:14.755953+00
-13	01950000-0000-7000-8000-000000000123	\N	delivery.delivered	\N	\N	{}	\N	2026-12-26 09:46:31.95736+00	9694cbcc-0c81-4a96-b8ae-ecdddf8d6c7b	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	200	\N	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 5, "circuit_state": "closed", "circuit_failure": 0}	2026-12-26 09:46:31.90018+00
-14	01950000-0000-7000-8000-000000000123	\N	delivery.delivered	\N	\N	{}	\N	2026-12-26 09:47:05.800124+00	a0ea191a-89a3-4398-bf99-cb4e4dc926c9	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	200	\N	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 5, "circuit_state": "closed", "circuit_failure": 0}	2026-12-26 09:47:05.751815+00
-15	01950000-0000-7000-8000-000000000123	\N	delivery.delivered	\N	\N	{}	\N	2026-12-26 09:47:20.657595+00	77790757-28af-4638-aa34-1c1db9d3a613	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	200	\N	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 2, "circuit_state": "closed", "circuit_failure": 0}	2026-12-26 09:47:20.639961+00
-16	01950000-0000-7000-8000-000000000123	\N	delivery.delivered	\N	\N	{}	\N	2026-12-26 09:47:40.880545+00	955d6bea-31e2-4f84-beda-f69de2051e12	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	200	\N	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 3, "circuit_state": "closed", "circuit_failure": 0}	2026-12-26 09:47:40.859171+00
-17	01950000-0000-7000-8000-000000000123	\N	delivery.retrying	\N	\N	{}	\N	2026-12-26 09:53:05.119024+00	84fc6b51-ff55-4d81-8516-7d154e63d543	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	502	HTTP_502	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 5, "circuit_state": "closed", "circuit_failure": 1}	2026-12-26 09:53:05.096198+00
-18	01950000-0000-7000-8000-000000000123	\N	delivery.retrying	\N	\N	{}	\N	2026-12-26 09:53:56.867934+00	28012ec7-6446-4faf-8fe5-3d9b8bc56f32	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	400	HTTP_400	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 3, "circuit_state": "closed", "circuit_failure": 2}	2026-12-26 09:53:56.843779+00
-19	01950000-0000-7000-8000-000000000123	\N	delivery.delivered	\N	\N	{}	\N	2026-12-26 09:56:29.683495+00	37948c80-0ca4-4f56-ad34-f6c879ff3efe	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	200	\N	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 2, "circuit_state": "closed", "circuit_failure": 0}	2026-12-26 09:56:29.66259+00
-20	01950000-0000-7000-8000-000000000123	\N	delivery.retrying	\N	\N	{}	\N	2026-12-26 09:57:18.629214+00	3a3f6b14-1faf-4c47-b8c7-54c355e25c89	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000e01	503	HTTP_503	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 2, "circuit_state": "closed", "circuit_failure": 1}	2026-12-26 09:57:18.605783+00
-21	01950000-0000-7000-8000-000000000123	\N	endpoint.seeded	\N	\N	{}	\N	2026-12-26 10:02:17.524397+00	829bcdb3-0841-7dab-9834-f6f8c41de81c	01950000-0000-7000-8000-000000000123	\N	01950000-0000-7000-8000-000000000f01	\N	\N	{"source": "seed_endpoints.php", "tenant_id": "01950000-0000-7000-8000-000000000123", "target_url": "http://127.0.0.1:18080/webhook-test"}	2026-12-26 10:02:17.524397+00
-22	01950000-0000-7000-8000-000000000123	\N	delivery.delivered	\N	\N	{}	\N	2026-12-26 10:03:08.774589+00	de47913a-a041-447e-80fa-9ec16b6d9154	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000f01	200	\N	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 2, "circuit_state": "closed", "circuit_failure": 0}	2026-12-26 10:03:08.753858+00
-23	01950000-0000-7000-8000-000000000123	\N	delivery.delivered	\N	\N	{}	\N	2026-12-26 15:26:51.44337+00	22392062-2d21-4d99-95c2-408dca986b31	01950000-0000-7000-8000-00000000e001	01950000-0000-7000-8000-00000000d001	01950000-0000-7000-8000-000000000f01	200	\N	{"source": "go-dispatcher", "attempt": 1, "duration_ms": 4, "circuit_state": "closed", "circuit_failure": 0}	2026-12-26 15:26:51.397176+00
-\.
-
-
---
--- TOC entry 3588 (class 0 OID 36132)
--- Dependencies: 218
--- Data for Name: webhook_deliveries; Type: TABLE DATA; Schema: public; Owner: postgres
---
-
-COPY public.webhook_deliveries (delivery_id, event_id, endpoint_id, tenant_id, status, attempt_count, next_attempt_at, last_http_status, last_error_code, locked_at, locked_by, delivered_at, created_at, updated_at) FROM stdin;
-01a2b175-9c54-7867-874a-7ecc009d3735	01a2b175-9c3b-757d-98a8-eabdf7c3c801	01950000-0000-7000-8000-000000000e01	01950000-0000-7000-8000-000000000123	queued	0	2026-12-26 08:26:44.667504+00	\N	\N	\N	\N	\N	2026-12-26 08:26:44.667504+00	2026-12-26 08:26:44.667504+00
-\.
-
-
---
--- TOC entry 3586 (class 0 OID 36104)
--- Dependencies: 216
--- Data for Name: webhook_endpoints; Type: TABLE DATA; Schema: public; Owner: postgres
---
-
-COPY public.webhook_endpoints (id, tenant_id, url, status, secret_current_enc, secret_current_hash, secret_prev_enc, secret_prev_expires_at, timeout_ms, max_retries, rate_limit_rps, created_at, updated_at, target_url, signing_secret, failure_threshold, cooldown_ms) FROM stdin;
-01950000-0000-7000-8000-000000000e01	01950000-0000-7000-8000-000000000123	\N	active	\N	\N	\N	\N	10000	5	20	2026-12-26 08:24:39.496278+00	2026-12-26 08:24:39.496278+00	http://127.0.0.1:18080/webhook-test	95ffd4d4331af01bf2e11d97c4ac032fc7ade5298c5f89e2f48baf1f842d2643	5	30000
-01950000-0000-7000-8000-000000000f01	01950000-0000-7000-8000-000000000123	\N	active	\N	\N	\N	\N	10000	5	20	2026-12-26 10:02:17.524397+00	2026-12-26 10:02:17.524397+00	http://127.0.0.1:18080/webhook-test	c0f696167f3d4a67638945cfd675072717a9fd8a0f992ec78f0efad69571e366	5	30000
-\.
-
-
---
--- TOC entry 3587 (class 0 OID 36123)
--- Dependencies: 217
--- Data for Name: webhook_outbox_events; Type: TABLE DATA; Schema: public; Owner: postgres
---
-
-COPY public.webhook_outbox_events (event_id, tenant_id, event_type, payload_json, occurred_at, published_at, created_at) FROM stdin;
-01a2b161-bf65-7364-82a2-236d4ac92092	01950000-0000-7000-8000-000000000123	order.paid	{"event": "order.paid", "amount": 150000, "order_id": "ORD-9981"}	2026-12-26 08:05:02+00	\N	2026-12-26 08:05:02.948773+00
-01a2b175-9c3b-757d-98a8-eabdf7c3c801	01950000-0000-7000-8000-000000000123	order.paid	{"event": "order.paid", "amount": 150000, "order_id": "ORD-9981"}	2026-12-26 08:26:44+00	\N	2026-12-26 08:26:44.667504+00
-\.
-
-
---
--- TOC entry 3598 (class 0 OID 0)
--- Dependencies: 219
--- Name: webhook_audit_logs_id_seq; Type: SEQUENCE SET; Schema: public; Owner: postgres
---
-
-SELECT pg_catalog.setval('public.webhook_audit_logs_id_seq', 23, true);
-
-
---
--- TOC entry 3418 (class 2606 OID 36144)
--- Name: webhook_deliveries uq_delivery_event_endpoint; Type: CONSTRAINT; Schema: public; Owner: postgres
---
-
-ALTER TABLE ONLY public.webhook_deliveries
-    ADD CONSTRAINT uq_delivery_event_endpoint UNIQUE (event_id, endpoint_id);
-
-
---
--- TOC entry 3424 (class 2606 OID 36164)
--- Name: webhook_audit_logs webhook_audit_logs_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
---
-
-ALTER TABLE ONLY public.webhook_audit_logs
-    ADD CONSTRAINT webhook_audit_logs_pkey PRIMARY KEY (id, created_at);
-
-
---
--- TOC entry 3430 (class 2606 OID 36193)
--- Name: webhook_audit_logs_2027_01 webhook_audit_logs_2027_01_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
---
-
-ALTER TABLE ONLY public.webhook_audit_logs_2027_01
-    ADD CONSTRAINT webhook_audit_logs_2027_01_pkey PRIMARY KEY (id, created_at);
-
-
---
--- TOC entry 3426 (class 2606 OID 36171)
--- Name: webhook_audit_logs_default webhook_audit_logs_default_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
---
-
-ALTER TABLE ONLY public.webhook_audit_logs_default
-    ADD CONSTRAINT webhook_audit_logs_default_pkey PRIMARY KEY (id, created_at);
-
-
---
--- TOC entry 3420 (class 2606 OID 36142)
--- Name: webhook_deliveries webhook_deliveries_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
---
-
-ALTER TABLE ONLY public.webhook_deliveries
-    ADD CONSTRAINT webhook_deliveries_pkey PRIMARY KEY (delivery_id);
-
-
---
--- TOC entry 3408 (class 2606 OID 36122)
--- Name: webhook_endpoints webhook_endpoints_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
---
-
-ALTER TABLE ONLY public.webhook_endpoints
-    ADD CONSTRAINT webhook_endpoints_pkey PRIMARY KEY (id);
-
-
---
--- TOC entry 3412 (class 2606 OID 36131)
--- Name: webhook_outbox_events webhook_outbox_events_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
---
-
-ALTER TABLE ONLY public.webhook_outbox_events
-    ADD CONSTRAINT webhook_outbox_events_pkey PRIMARY KEY (event_id);
-
-
---
--- TOC entry 3421 (class 1259 OID 36184)
--- Name: idx_audit_target_created; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX idx_audit_target_created ON ONLY public.webhook_audit_logs USING btree (target_type, target_id, created_at DESC);
-
-
---
--- TOC entry 3422 (class 1259 OID 36182)
--- Name: idx_audit_tenant_created; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX idx_audit_tenant_created ON ONLY public.webhook_audit_logs USING btree (tenant_id, created_at DESC);
-
-
---
--- TOC entry 3413 (class 1259 OID 36181)
--- Name: idx_deliveries_dlq; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX idx_deliveries_dlq ON public.webhook_deliveries USING btree (tenant_id, updated_at DESC) WHERE (status = 'failed_dlq'::public.webhook_delivery_status);
-
-
---
--- TOC entry 3414 (class 1259 OID 36178)
--- Name: idx_deliveries_due_queue; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX idx_deliveries_due_queue ON public.webhook_deliveries USING btree (next_attempt_at, delivery_id) INCLUDE (endpoint_id, event_id, attempt_count) WHERE (status = ANY (ARRAY['queued'::public.webhook_delivery_status, 'retrying'::public.webhook_delivery_status]));
-
-
---
--- TOC entry 3415 (class 1259 OID 36180)
--- Name: idx_deliveries_event_id; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX idx_deliveries_event_id ON public.webhook_deliveries USING btree (event_id);
-
-
---
--- TOC entry 3416 (class 1259 OID 36179)
--- Name: idx_deliveries_tenant_status_updated; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX idx_deliveries_tenant_status_updated ON public.webhook_deliveries USING btree (tenant_id, status, updated_at DESC);
-
-
---
--- TOC entry 3405 (class 1259 OID 36175)
--- Name: idx_endpoints_status_updated; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX idx_endpoints_status_updated ON public.webhook_endpoints USING btree (status, updated_at DESC);
-
-
---
--- TOC entry 3406 (class 1259 OID 36174)
--- Name: idx_endpoints_tenant_active; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX idx_endpoints_tenant_active ON public.webhook_endpoints USING btree (tenant_id, id) INCLUDE (url, timeout_ms, max_retries, rate_limit_rps) WHERE (status = 'active'::public.webhook_endpoint_status);
-
-
---
--- TOC entry 3409 (class 1259 OID 36177)
--- Name: idx_outbox_tenant_occurred; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX idx_outbox_tenant_occurred ON public.webhook_outbox_events USING btree (tenant_id, occurred_at DESC);
-
-
---
--- TOC entry 3410 (class 1259 OID 36176)
--- Name: idx_outbox_unpublished; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX idx_outbox_unpublished ON public.webhook_outbox_events USING btree (occurred_at, event_id) WHERE (published_at IS NULL);
-
-
---
--- TOC entry 3431 (class 1259 OID 36195)
--- Name: webhook_audit_logs_2027_01_target_type_target_id_created_at_idx; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX webhook_audit_logs_2027_01_target_type_target_id_created_at_idx ON public.webhook_audit_logs_2027_01 USING btree (target_type, target_id, created_at DESC);
-
-
---
--- TOC entry 3432 (class 1259 OID 36194)
--- Name: webhook_audit_logs_2027_01_tenant_id_created_at_idx; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX webhook_audit_logs_2027_01_tenant_id_created_at_idx ON public.webhook_audit_logs_2027_01 USING btree (tenant_id, created_at DESC);
-
-
---
--- TOC entry 3427 (class 1259 OID 36185)
--- Name: webhook_audit_logs_default_target_type_target_id_created_at_idx; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX webhook_audit_logs_default_target_type_target_id_created_at_idx ON public.webhook_audit_logs_default USING btree (target_type, target_id, created_at DESC);
-
-
---
--- TOC entry 3428 (class 1259 OID 36183)
--- Name: webhook_audit_logs_default_tenant_id_created_at_idx; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX webhook_audit_logs_default_tenant_id_created_at_idx ON public.webhook_audit_logs_default USING btree (tenant_id, created_at DESC);
-
-
---
--- TOC entry 3436 (class 0 OID 0)
--- Name: webhook_audit_logs_2027_01_pkey; Type: INDEX ATTACH; Schema: public; Owner: postgres
---
-
-ALTER INDEX public.webhook_audit_logs_pkey ATTACH PARTITION public.webhook_audit_logs_2027_01_pkey;
-
-
---
--- TOC entry 3437 (class 0 OID 0)
--- Name: webhook_audit_logs_2027_01_target_type_target_id_created_at_idx; Type: INDEX ATTACH; Schema: public; Owner: postgres
---
-
-ALTER INDEX public.idx_audit_target_created ATTACH PARTITION public.webhook_audit_logs_2027_01_target_type_target_id_created_at_idx;
-
-
---
--- TOC entry 3438 (class 0 OID 0)
--- Name: webhook_audit_logs_2027_01_tenant_id_created_at_idx; Type: INDEX ATTACH; Schema: public; Owner: postgres
---
-
-ALTER INDEX public.idx_audit_tenant_created ATTACH PARTITION public.webhook_audit_logs_2027_01_tenant_id_created_at_idx;
-
-
---
--- TOC entry 3433 (class 0 OID 0)
--- Name: webhook_audit_logs_default_pkey; Type: INDEX ATTACH; Schema: public; Owner: postgres
---
-
-ALTER INDEX public.webhook_audit_logs_pkey ATTACH PARTITION public.webhook_audit_logs_default_pkey;
-
-
---
--- TOC entry 3434 (class 0 OID 0)
--- Name: webhook_audit_logs_default_target_type_target_id_created_at_idx; Type: INDEX ATTACH; Schema: public; Owner: postgres
---
-
-ALTER INDEX public.idx_audit_target_created ATTACH PARTITION public.webhook_audit_logs_default_target_type_target_id_created_at_idx;
-
-
---
--- TOC entry 3435 (class 0 OID 0)
--- Name: webhook_audit_logs_default_tenant_id_created_at_idx; Type: INDEX ATTACH; Schema: public; Owner: postgres
---
-
-ALTER INDEX public.idx_audit_tenant_created ATTACH PARTITION public.webhook_audit_logs_default_tenant_id_created_at_idx;
-
-
---
--- TOC entry 3442 (class 2620 OID 36156)
--- Name: webhook_deliveries trg_webhook_deliveries_updated_at; Type: TRIGGER; Schema: public; Owner: postgres
---
-
-CREATE TRIGGER trg_webhook_deliveries_updated_at BEFORE UPDATE ON public.webhook_deliveries FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
-
-
---
--- TOC entry 3441 (class 2620 OID 36155)
--- Name: webhook_endpoints trg_webhook_endpoints_updated_at; Type: TRIGGER; Schema: public; Owner: postgres
---
-
-CREATE TRIGGER trg_webhook_endpoints_updated_at BEFORE UPDATE ON public.webhook_endpoints FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
-
-
---
--- TOC entry 3439 (class 2606 OID 36150)
--- Name: webhook_deliveries webhook_deliveries_endpoint_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: postgres
---
-
-ALTER TABLE ONLY public.webhook_deliveries
-    ADD CONSTRAINT webhook_deliveries_endpoint_id_fkey FOREIGN KEY (endpoint_id) REFERENCES public.webhook_endpoints(id) ON DELETE RESTRICT;
-
-
---
--- TOC entry 3440 (class 2606 OID 36145)
--- Name: webhook_deliveries webhook_deliveries_event_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: postgres
---
-
-ALTER TABLE ONLY public.webhook_deliveries
-    ADD CONSTRAINT webhook_deliveries_event_id_fkey FOREIGN KEY (event_id) REFERENCES public.webhook_outbox_events(event_id) ON DELETE RESTRICT;
-
-
--- Completed on 2026-12-26 22:34:00 WIB
-
---
--- PostgreSQL database dump complete
---
-
-
+CREATE INDEX IF NOT EXISTS idx_attempts_delivery
+    ON public.webhook_delivery_attempts (delivery_id, attempt_number DESC);
+
+-- ============================================================================
+-- 7. WEBHOOK AUDIT LOGS (Partitioned by occurred_at)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.webhook_audit_logs (
+    audit_id        UUID         NOT NULL DEFAULT gen_random_uuid(),
+    tenant_id       UUID         NOT NULL,
+    event_id        UUID         NOT NULL,
+    delivery_id     UUID         NULL,
+    endpoint_id     UUID         NULL,
+    action          VARCHAR(64)  NOT NULL,
+    http_status     SMALLINT     NULL,
+    error_code      VARCHAR(64)  NULL,
+    metadata_json   JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    occurred_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+
+    PRIMARY KEY (audit_id, occurred_at)
+) PARTITION BY RANGE (occurred_at);
+
+-- Partisi default (catch-all agar insert tidak gagal bila partisi bulanan belum dibuat)
+CREATE TABLE IF NOT EXISTS public.webhook_audit_logs_default
+    PARTITION OF public.webhook_audit_logs DEFAULT;
+
+-- Contoh partisi bulanan (sesuaikan dengan rentang uji/produksi)
+CREATE TABLE IF NOT EXISTS public.webhook_audit_logs_2026_12
+    PARTITION OF public.webhook_audit_logs
+    FOR VALUES FROM ('2026-12-01 00:00:00+00') TO ('2027-01-01 00:00:00+00');
+
+CREATE TABLE IF NOT EXISTS public.webhook_audit_logs_2027_01
+    PARTITION OF public.webhook_audit_logs
+    FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2027-02-01 00:00:00+00');
+
+CREATE INDEX IF NOT EXISTS idx_audit_tenant_occurred
+    ON public.webhook_audit_logs (tenant_id, occurred_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_delivery_occurred
+    ON public.webhook_audit_logs (delivery_id, occurred_at DESC)
+    WHERE delivery_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_audit_event_occurred
+    ON public.webhook_audit_logs (event_id, occurred_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_action_occurred
+    ON public.webhook_audit_logs (action, occurred_at DESC);
+
+-- ============================================================================
+-- 8. SEED TENANT AWAL (Opsional untuk smoke test)
+-- ============================================================================
+INSERT INTO public.tenants (id, slug, name, status)
+VALUES ('01950000-0000-7000-8000-000000000123', 'default-tenant', 'Default Tenant', 'active')
+ON CONFLICT (id) DO NOTHING;

@@ -79,30 +79,35 @@ try {
     // 1) Save to webhook_outbox_events (source of truth when domain events occur)
     $stmtOutbox = $pdo->prepare(<<<'SQL'
         INSERT INTO webhook_outbox_events (
-            event_id,
+            id,
+            idempotency_key,
             tenant_id,
             event_type,
             payload_json,
             occurred_at,
             published_at
         ) VALUES (
-            :event_id,
-            :tenant_id,
+            :id::uuid,
+            :idempotency_key,
+            :tenant_id::uuid,
             :event_type,
             :payload_json::jsonb,
             :occurred_at::timestamptz,
             NULL
         )
-        RETURNING event_id
+        RETURNING id
     SQL);
 
     $stmtOutbox->execute([
-        ':event_id'     => $outboxEventId,
-        ':tenant_id'    => $tenantUuid,
-        ':event_type'   => $eventType,
-        ':payload_json' => json_encode($payload, JSON_THROW_ON_ERROR),
-        ':occurred_at'  => $occurredAt,
+        ':id'              => $outboxEventId,
+        ':idempotency_key' => $outboxEventId, // atau key idempotency terpisah bila ada
+        ':tenant_id'       => $tenantUuid,
+        ':event_type'      => $eventType,
+        ':payload_json'    => json_encode($payload, JSON_THROW_ON_ERROR),
+        ':occurred_at'     => $occurredAt,
     ]);
+
+    $persistedEventId = (string) $stmtOutbox->fetchColumn();
 
     // 2) Optional: fan-out the initial line to webhook_deliveries for all tenant active endpoints
     $stmtEndpoints = $pdo->prepare(<<<'SQL'
@@ -117,20 +122,24 @@ try {
     if ($endpoints !== []) {
         $stmtDelivery = $pdo->prepare(<<<'SQL'
             INSERT INTO webhook_deliveries (
-                delivery_id,
+                id,
                 event_id,
                 endpoint_id,
                 tenant_id,
                 status,
                 attempt_count,
-                next_attempt_at
+                next_attempt_at,
+                created_at,
+                updated_at
             ) VALUES (
                 :delivery_id,
                 :event_id,
                 :endpoint_id,
                 :tenant_id,
-                'queued',
+                'pending',
                 0,
+                NOW(),
+                NOW(),
                 NOW()
             )
             ON CONFLICT (event_id, endpoint_id) DO NOTHING
@@ -139,7 +148,7 @@ try {
         foreach ($endpoints as $endpointId) {
             $stmtDelivery->execute([
                 ':delivery_id' => $uuidv7(),
-                ':event_id'    => $outboxEventId,
+                ':event_id'    => $persistedEventId,
                 ':endpoint_id' => (string) $endpointId,
                 ':tenant_id'   => $tenantUuid,
             ]);

@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -254,6 +255,34 @@ func envBool(key string, fallback bool) bool {
 	return b
 }
 
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envIntOrDefault(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+func newHTTPClientForJob(job DeliveryJob, allowHTTP bool) *http.Client {
+	client := newHTTPClient()
+	if job.Timeout > 0 {
+		client.Timeout = job.Timeout
+	}
+	_ = allowHTTP // pertahankan di signature untuk kebijakan transport/redirect bila diperlukan
+	return client
+}
+
 func newToken() string {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
@@ -479,32 +508,56 @@ func dispatchWebhook(
 }
 
 func main() {
-	rdb := redis.NewClient(&redis.Options{
-		Addr: "127.0.0.1:6379",
-		DB:   1,
-	})
-	defer rdb.Close()
-
-	guard := NewGuard(rdb, "prod")
-	httpClient := newHTTPClient()
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	job, _, err := loadDeliveryJobFromArgs(os.Args[1:])
+	job, allowHTTP, err := loadDeliveryJobFromArgs(os.Args[1:])
 	if err != nil {
-		log.Fatalf("validasi parameter job gagal:\n%v", err)
+		log.Fatalf("job parameter validation failed:\n%v", err)
 	}
 
-	var audit *AuditLogger
-	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
-		db, err := sql.Open("pgx", dsn)
+	redisAddr := envOrDefault("REDIS_ADDR", "127.0.0.1:6379")
+	redisDB := envIntOrDefault("REDIS_DB", 1)
+	redisEnv := envOrDefault("GUARD_ENV", "prod")
+
+	rdb := redis.NewClient(&redis.Options{
+		Addr: redisAddr,
+		DB:   redisDB,
+	})
+	defer func() {
+		if closeErr := rdb.Close(); closeErr != nil {
+			log.Printf("[warn] failed to close redis client: %v", closeErr)
+		}
+	}()
+
+	guard := NewGuard(rdb, redisEnv)
+	httpClient := newHTTPClientForJob(job, allowHTTP) // fallback ke newHTTPClient() bila belum punya helper ini
+	// httpClient := newHTTPClient()
+
+	var (
+		db    *sql.DB
+		audit *AuditLogger
+	)
+	if dsn := strings.TrimSpace(os.Getenv("DATABASE_URL")); dsn != "" {
+		db, err = sql.Open("pgx", dsn)
 		if err != nil {
 			log.Fatalf("failed to open postgres connection: %v", err)
 		}
-		defer db.Close()
+		defer func() {
+			if closeErr := db.Close(); closeErr != nil {
+				log.Printf("[warn] failed to close postgres connection: %v", closeErr)
+			}
+		}()
+
+		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		pingErr := db.PingContext(pingCtx)
+		cancel()
+		if pingErr != nil {
+			log.Fatalf("failed to ping postgres: %v", pingErr)
+		}
 
 		audit = NewAuditLogger(db, 4096, 100, 250*time.Millisecond)
+		// Didaftarkan setelah db.Close() agar dieksekusi LEBIH DULU (LIFO) saat exit.
 		defer audit.Close(5 * time.Second)
 	}
 
@@ -530,7 +583,7 @@ func main() {
 	}
 
 	log.Printf(
-		"[result] delivery=%s status=%s attempt=%d http=%s err_code=%s next_attempt=%s cb=%s(%d) err=%v",
+		"[result] delivery=%s status=%s attempt=%d http=%s err_code=%s next_attempt=%s cb=%s(%d) allow_http=%v err=%v",
 		res.DeliveryID,
 		res.Status,
 		res.AttemptCount,
@@ -539,6 +592,11 @@ func main() {
 		nextAttempt,
 		cbState,
 		res.CircuitFailure,
+		allowHTTP,
 		err,
 	)
+
+	// if err != nil && !errors.Is(err, context.Canceled) {
+	// 	os.Exit(1)
+	// }
 }

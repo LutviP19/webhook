@@ -14,10 +14,13 @@ import (
 type DeliveryStatus string
 
 const (
-	StatusQueued    DeliveryStatus = "queued"
-	StatusRetrying  DeliveryStatus = "retrying"
-	StatusDelivered DeliveryStatus = "delivered"
-	StatusFailedDLQ DeliveryStatus = "failed_dlq"
+	StatusQueued     DeliveryStatus = "queued"
+	StatusPending    DeliveryStatus = "pending"
+	StatusProcessing DeliveryStatus = "processing"
+	StatusRetrying   DeliveryStatus = "retrying"
+	StatusDelivered  DeliveryStatus = "delivered"
+	StatusFailedDLQ  DeliveryStatus = "failed_dlq"
+	StatusCancelled  DeliveryStatus = "cancelled"
 )
 
 type DeliveryResult struct {

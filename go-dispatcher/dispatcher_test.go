@@ -16,7 +16,7 @@ import (
 
 // --- 1. Test Klasifikasi Status HTTP (Selaras dengan tabel simulasi /webhook-test) ---
 
-func classifyHTTPOutcome(status int) (deliveryStatus string, errCode string, retryable bool) {
+func classifyHTTPOutcomeTest(status int) (deliveryStatus string, errCode string, retryable bool) {
 	switch {
 	case status >= 200 && status < 300:
 		return "delivered", "none", false
@@ -47,9 +47,9 @@ func TestClassifyHTTPOutcome(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			gotStatus, gotCode, gotRetry := classifyHTTPOutcome(tc.httpStatus)
+			gotStatus, gotCode, gotRetry := classifyHTTPOutcomeTest(tc.httpStatus)
 			if gotStatus != tc.wantStatus || gotCode != tc.wantCode || gotRetry != tc.wantRetry {
-				t.Fatalf("classifyHTTPOutcome(%d) = (%q, %q, %v), want (%q, %q, %v)",
+				t.Fatalf("classifyHTTPOutcomeTest(%d) = (%q, %q, %v), want (%q, %q, %v)",
 					tc.httpStatus, gotStatus, gotCode, gotRetry,
 					tc.wantStatus, tc.wantCode, tc.wantRetry)
 			}
