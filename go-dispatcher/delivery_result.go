@@ -68,13 +68,13 @@ func classifyNetworkError(err error) string {
 
 func shouldTripCircuitBreaker(httpStatus *int, errCode string) bool {
 	if errCode != "" {
-		// Timeout/network error berkontribusi ke circuit breaker
+		// Timeouts/network errors contribute to circuit breakers
 		return true
 	}
 	if httpStatus == nil {
 		return false
 	}
-	// 5xx selalu dianggap gagal endpoint; 429 opsional sesuai kebijakan
+	// 5xx is always considered a failed endpoint; 429 optional as per policy
 	return *httpStatus >= 500 || *httpStatus == http.StatusTooManyRequests
 }
 

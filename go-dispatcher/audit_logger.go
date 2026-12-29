@@ -212,6 +212,4 @@ func (al *AuditLogger) insertBatch(ctx context.Context, batch []AuditEntry) erro
 	}
 	log.Printf("[audit] flushed %d rows", len(batch))
 	return nil
-
-	// return tx.Commit()
 }

@@ -36,7 +36,7 @@ $guard = new WebhookRedisGuard($redis, env: 'prod');
 
 // Example of inbound input (should be from a validated JSON request body)
 $tenantUuid = '01950000-0000-7000-8000-000000000123';
-$eventId    = '01950000-0000-7000-8000-00000000e001'; // The external idempotency key of the sender
+$eventId    = '01a2bfff-6002-70b0-a022-d79482dd6f6e'; // The external idempotency key of the sender
 $eventType  = 'order.paid';
 $payload    = ['event' => $eventType, 'order_id' => 'ORD-9981', 'amount' => 150000];
 $occurredAt = (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format(DateTimeInterface::ATOM);
@@ -60,13 +60,15 @@ $uuidv7 = static function (): string {
 };
 
 // Idempotency key per tenant + external event_id
-$idemKey = sprintf('wh:prod:v1:idem:%s:%s', $tenantUuid, $eventId);
+$idempotencyKey = $eventId;
+$idemKey = sprintf('wh:prod:v1:idem:%s:%s', $tenantUuid, $idempotencyKey);
 
-if (!$guard->claimIdempotency($tenantUuid, $eventId, ttlSeconds: 86400)) {
+if (!$guard->claimIdempotency($tenantUuid, $idempotencyKey, ttlSeconds: 86400)) {
     http_response_code(202);
     echo json_encode([
         'status'   => 'duplicate_ignored',
         'event_id' => $eventId,
+        'idem_id'  => $idempotencyKey,
     ], JSON_THROW_ON_ERROR) . PHP_EOL;
     exit;
 }
@@ -81,6 +83,7 @@ try {
         INSERT INTO webhook_outbox_events (
             id,
             idempotency_key,
+            external_event_id,
             tenant_id,
             event_type,
             payload_json,
@@ -89,6 +92,7 @@ try {
         ) VALUES (
             :id::uuid,
             :idempotency_key,
+            :external_event_id,
             :tenant_id::uuid,
             :event_type,
             :payload_json::jsonb,
@@ -99,12 +103,13 @@ try {
     SQL);
 
     $stmtOutbox->execute([
-        ':id'              => $outboxEventId,
-        ':idempotency_key' => $outboxEventId, // atau key idempotency terpisah bila ada
-        ':tenant_id'       => $tenantUuid,
-        ':event_type'      => $eventType,
-        ':payload_json'    => json_encode($payload, JSON_THROW_ON_ERROR),
-        ':occurred_at'     => $occurredAt,
+        ':id'                => $outboxEventId,
+        ':idempotency_key'   => $idempotencyKey, // or a separate idempotency key if any
+        ':external_event_id' => $eventId,
+        ':tenant_id'         => $tenantUuid,
+        ':event_type'        => $eventType,
+        ':payload_json'      => json_encode($payload, JSON_THROW_ON_ERROR),
+        ':occurred_at'       => $occurredAt,
     ]);
 
     $persistedEventId = (string) $stmtOutbox->fetchColumn();

@@ -31,12 +31,12 @@ type jobFileDTO struct {
 	EndpointID       *string          `json:"endpoint_id"`
 	TargetURL        *string          `json:"target_url"`
 	PayloadJSON      *json.RawMessage `json:"payload_json"`
-	Timeout          *string          `json:"timeout"` // contoh: "5s"
+	Timeout          *string          `json:"timeout"` // example: "5s"
 	AttemptCount     *int             `json:"attempt_count"`
 	MaxRetries       *int             `json:"max_retries"`
 	RateLimitRPS     *int             `json:"rate_limit_rps"`
 	FailureThreshold *int             `json:"failure_threshold"`
-	Cooldown         *string          `json:"cooldown"` // contoh: "30s"
+	Cooldown         *string          `json:"cooldown"` // example: "30s"
 }
 
 func loadDeliveryJobFromArgs(args []string) (DeliveryJob, bool, error) {
@@ -65,7 +65,7 @@ func loadDeliveryJobFromArgs(args []string) (DeliveryJob, bool, error) {
 
 	job := DefaultSmokeJob()
 
-	// 1. Apply JSON file jika ada
+	// 1. Apply JSON file if any
 	if *jobFile != "" {
 		raw, err := os.ReadFile(*jobFile)
 		if err != nil {
@@ -80,12 +80,12 @@ func loadDeliveryJobFromArgs(args []string) (DeliveryJob, bool, error) {
 		}
 	}
 
-	// 2. Apply ENV overrides jika diset
+	// 2. Apply ENV overrides if set
 	if err := applyJobEnv(&job); err != nil {
 		return DeliveryJob{}, false, err
 	}
 
-	// 3. Apply CLI flags yang eksplisit di-set
+	// 3. Apply CLI flags that are explicitly set
 	visited := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 
@@ -279,7 +279,7 @@ func newHTTPClientForJob(job DeliveryJob, allowHTTP bool) *http.Client {
 	if job.Timeout > 0 {
 		client.Timeout = job.Timeout
 	}
-	_ = allowHTTP // pertahankan di signature untuk kebijakan transport/redirect bila diperlukan
+	_ = allowHTTP // maintain in the signature for the transport/redirect policy if necessary
 	return client
 }
 
@@ -367,7 +367,7 @@ func dispatchWebhook(
 		}
 
 		result.Status = StatusRetrying
-		result.AttemptCount = job.AttemptCount // jangan hanguskan kuota retry saat diblokir guard
+		result.AttemptCount = job.AttemptCount // Don't burn up your retry quota when blocked by guard
 		result.CircuitState = decision.Reason
 		result.ErrorCode = &code
 		result.NextAttemptAt = now.Add(retryDelay)
@@ -391,9 +391,13 @@ func dispatchWebhook(
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Webhook-Delivery-Id", job.DeliveryID)
+	if job.EventID != "" {
+		req.Header.Set("X-Webhook-Event-Id", job.EventID)
+	}
 
 	recordOutcomeAndAudit := func(success bool, errCode string, durationMs int64, action string) {
 		prevCBState := result.CircuitState
+		statusStr := string(result.Status)
 
 		if shouldTripCircuitBreaker(result.HTTPStatus, errCode) || success {
 			cbStatus, failures, cbErr := guard.RecordOutcome(
@@ -422,6 +426,7 @@ func dispatchWebhook(
 			DeliveryID: job.DeliveryID,
 			EndpointID: job.EndpointID,
 			Action:     action,
+			Status:     &statusStr,
 			HTTPStatus: result.HTTPStatus,
 			ErrorCode:  result.ErrorCode,
 			DurationMs: durationMs,
@@ -441,6 +446,7 @@ func dispatchWebhook(
 				DeliveryID: job.DeliveryID,
 				EndpointID: job.EndpointID,
 				Action:     "circuit.opened",
+				Status:     &statusStr,
 				HTTPStatus: result.HTTPStatus,
 				ErrorCode:  result.ErrorCode,
 				DurationMs: durationMs,
@@ -531,8 +537,7 @@ func main() {
 	}()
 
 	guard := NewGuard(rdb, redisEnv)
-	httpClient := newHTTPClientForJob(job, allowHTTP) // fallback ke newHTTPClient() bila belum punya helper ini
-	// httpClient := newHTTPClient()
+	httpClient := newHTTPClientForJob(job, allowHTTP)
 
 	var (
 		db    *sql.DB
@@ -557,7 +562,7 @@ func main() {
 		}
 
 		audit = NewAuditLogger(db, 4096, 100, 250*time.Millisecond)
-		// Didaftarkan setelah db.Close() agar dieksekusi LEBIH DULU (LIFO) saat exit.
+		// Registered after db.Close() to be executed FIRST (LIFO) on exit.
 		defer audit.Close(5 * time.Second)
 	}
 
@@ -595,8 +600,4 @@ func main() {
 		allowHTTP,
 		err,
 	)
-
-	// if err != nil && !errors.Is(err, context.Canceled) {
-	// 	os.Exit(1)
-	// }
 }

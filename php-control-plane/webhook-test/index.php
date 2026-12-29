@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 $uriPath = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
 $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
+$deliveryId = $_SERVER['HTTP_X_WEBHOOK_DELIVERY_ID'] ?? '';
+$eventId = $_SERVER['HTTP_X_WEBHOOK_EVENT_ID'] ?? '';
 
-$stateFile = __DIR__ . '/tmp/webhook_test_state.json';
+$stateFile = __DIR__ . "/tmp/webhook_test_state_{$deliveryId}.json";
 $mockMode = 'ok'; // ok | 502 | 503 | 400 | 404 | slow | fail_n | random
 $defaultState = [
     'mode'        => $mockMode, 
@@ -24,8 +26,7 @@ $loadState = static function () use ($stateFile, $defaultState): array {
         return $defaultState;
     }
     $decoded = json_decode($raw, true);
-    // return is_array($decoded) ? array_merge($defaultState, $decoded) : $defaultState;
-    return $defaultState;
+     return is_array($decoded) ? array_merge($defaultState, $decoded) : $defaultState;
 };
 
 $saveState = static function (array $state) use ($stateFile): void {
@@ -40,7 +41,7 @@ $jsonResponse = static function (int $status, array $payload): void {
     echo json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
 };
 
-// Endpoint kontrol: cek / ubah mode secara dinamis
+// Control endpoint: check/change mode dynamically
 if ($uriPath === '/webhook-test/_mode') {
     $state = $loadState();
 
@@ -65,7 +66,7 @@ if ($uriPath === '/webhook-test/_mode') {
     exit;
 }
 
-// Endpoint kontrol: reset counter & riwayat
+// Control endpoints: counter reset & history
 if ($uriPath === '/webhook-test/_reset') {
     $state = $loadState();
     $state['hits'] = 0;
@@ -79,7 +80,7 @@ if ($uriPath === '/webhook-test/_reset') {
     exit;
 }
 
-// Hanya terima /webhook-test untuk simulasi dispatch
+// Only accept /webhook-test for simulated dispatch
 if ($uriPath !== '/webhook-test') {
     $jsonResponse(404, [
         'error' => 'not_found',
@@ -89,14 +90,14 @@ if ($uriPath !== '/webhook-test') {
 }
 
 $rawBody = file_get_contents('php://input') ?: '';
-$deliveryId = $_SERVER['HTTP_X_WEBHOOK_DELIVERY_ID'] ?? '';
 $contentType = $_SERVER['CONTENT_TYPE'] ?? '';
 
-// Override per-request opsional via query (?mode=502&delay=2) atau header X-Mock-Mode
+// Optional per-request override via query (?mode=502&delay=2) or X-Mock-Mode header
 $overrideMode = $_GET['mode'] ?? ($_SERVER['HTTP_X_MOCK_MODE'] ?? null);
 $overrideDelay = isset($_GET['delay']) ? max(1, (int) $_GET['delay']) : null;
 
 $state = $loadState();
+$state['mode'] = $overrideMode ?? $mockMode;
 $state['hits']++;
 $mode = is_string($overrideMode) && $overrideMode !== '' ? $overrideMode : (string) $state['mode'];
 
@@ -120,6 +121,7 @@ $record = [
     'at'           => gmdate('c'),
     'method'       => $method,
     'delivery_id'  => $deliveryId,
+    'event_id'     => $eventId,
     'content_type' => $contentType,
     'mode'         => $mode,
     'hit'          => $state['hits'],
@@ -135,11 +137,12 @@ $saveState($state);
 
 if (defined('STDERR') && is_resource(STDERR)) {
     fwrite(STDERR, sprintf(
-        "[webhook-test] hit=%d mode=%s status=%d delivery=%s bytes=%d\n",
+        "[webhook-test] hit=%d mode=%s status=%d delivery=%s event_id=%s bytes=%d\n",
         $state['hits'],
         $mode,
         $status,
         $deliveryId !== '' ? $deliveryId : '-',
+        $eventId !== '' ? $eventId : '-',
         strlen($rawBody)
     ));
 }
@@ -149,6 +152,7 @@ $jsonResponse($status, [
     'mode'        => $mode,
     'hit'         => $state['hits'],
     'delivery_id' => $deliveryId,
+    'event_id'    => $eventId,
     'status'      => $status,
 ]);
 
