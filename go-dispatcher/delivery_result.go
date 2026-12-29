@@ -14,7 +14,6 @@ import (
 type DeliveryStatus string
 
 const (
-	StatusQueued     DeliveryStatus = "queued"
 	StatusPending    DeliveryStatus = "pending"
 	StatusProcessing DeliveryStatus = "processing"
 	StatusRetrying   DeliveryStatus = "retrying"

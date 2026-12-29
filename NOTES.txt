@@ -37,4 +37,5 @@ cd php-control-plane/
 composer install
 
 php -S localhost:18080
+php seed_endpoints.php
 php inbound.php

@@ -7,10 +7,12 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -20,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/redis/go-redis/v9"
 )
@@ -306,14 +309,47 @@ func newHTTPClient() *http.Client {
 	return &http.Client{Transport: transport}
 }
 
+func serializeRequestHeaders(h http.Header) string {
+	headers := make(map[string]string, len(h))
+	for k, vals := range h {
+		if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "X-Webhook-Signature") {
+			headers[k] = "[redacted]"
+			continue
+		}
+		headers[k] = strings.Join(vals, ", ")
+	}
+	raw, err := json.Marshal(headers)
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
+
+func newUUIDv7() string {
+	id, err := uuid.NewV7()
+	if err != nil {
+		return uuid.NewString()
+	}
+	return id.String()
+}
+
+func payloadToPtr(raw json.RawMessage) *string {
+	if len(raw) == 0 {
+		return nil
+	}
+	s := string(raw)
+	return &s
+}
+
 func dispatchWebhook(
 	ctx context.Context,
 	client *http.Client,
+	db *sql.DB,
 	guard *Guard,
 	audit *AuditLogger,
 	job DeliveryJob,
 ) (DeliveryResult, error) {
-	now := time.Now()
+	now := time.Now().UTC()
 	nextAttempt := job.AttemptCount + 1
 
 	result := DeliveryResult{
@@ -334,15 +370,17 @@ func dispatchWebhook(
 	}
 	if !locked {
 		code := "LOCK_CONTENTION"
-		result.Status = StatusQueued
+		result.Status = StatusPending
 		result.AttemptCount = job.AttemptCount
 		result.ErrorCode = &code
 		result.NextAttemptAt = now.Add(3 * time.Second)
 		return result, nil
 	}
 	defer func() {
-		if relErr := guard.ReleaseDeliveryLock(context.Background(), job.DeliveryID, token); relErr != nil {
-			log.Printf("[warn] gagal release lock %s: %v", job.DeliveryID, relErr)
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if relErr := guard.ReleaseDeliveryLock(releaseCtx, job.DeliveryID, token); relErr != nil {
+			log.Printf("[warn] failed to release lock %s: %v", job.DeliveryID, relErr)
 		}
 	}()
 
@@ -367,7 +405,7 @@ func dispatchWebhook(
 		}
 
 		result.Status = StatusRetrying
-		result.AttemptCount = job.AttemptCount // Don't burn up your retry quota when blocked by guard
+		result.AttemptCount = job.AttemptCount
 		result.CircuitState = decision.Reason
 		result.ErrorCode = &code
 		result.NextAttemptAt = now.Add(retryDelay)
@@ -394,6 +432,76 @@ func dispatchWebhook(
 	if job.EventID != "" {
 		req.Header.Set("X-Webhook-Event-Id", job.EventID)
 	}
+	requestHeadersJSON := serializeRequestHeaders(req.Header)
+
+	persistAttempt := func(
+		outcome string,
+		startedAt time.Time,
+		finishedAt time.Time,
+		durationMs int64,
+		httpStatus *int,
+		errCode string,
+		errMsg string,
+	) {
+		if db == nil {
+			return
+		}
+
+		var status16 *int16
+		if httpStatus != nil {
+			v := int16(*httpStatus)
+			status16 = &v
+		}
+
+		var codePtr *string
+		if errCode != "" {
+			c := errCode
+			codePtr = &c
+		}
+
+		var msgPtr *string
+		if errMsg != "" {
+			m := errMsg
+			msgPtr = &m
+		}
+
+		latency := int32(durationMs)
+		if durationMs > math.MaxInt32 {
+			latency = math.MaxInt32
+		}
+
+		rec := DeliveryAttemptRecord{
+			ID:                 newUUIDv7(),
+			DeliveryID:         job.DeliveryID,
+			AttemptNumber:      result.AttemptCount,
+			RequestHeadersJSON: requestHeadersJSON,
+			HTTPStatus:         status16,
+			ErrorCode:          codePtr,
+			ErrorMessage:       msgPtr,
+			LatencyMs:          &latency,
+			StartedAt:          startedAt,
+			FinishedAt:         &finishedAt,
+		}
+
+		upd := DeliveryOutcomeUpdate{
+			DeliveryID:          job.DeliveryID,
+			Status:              result.Status,
+			AttemptCount:        result.AttemptCount,
+			NextAttemptAt:       &result.NextAttemptAt,
+			LockedBy:            &job.TenantID,
+			LockedUntil:         nil,
+			LastHTTPStatus:      status16,
+			LastErrorCode:       codePtr,
+			LastErrorMessage:    msgPtr,
+			ResponseBodyExcerpt: payloadToPtr(job.PayloadJSON),
+			DeliveredAt:         nil,
+		}
+
+		if recErr := recordFailedDeliveryAttempt(ctx, db, outcome, rec, upd); recErr != nil {
+			log.Printf("[warn] failed persist webhook_delivery_attempts delivery=%s attempt=%d: %v",
+				job.DeliveryID, nextAttempt, recErr)
+		}
+	}
 
 	recordOutcomeAndAudit := func(success bool, errCode string, durationMs int64, action string) {
 		prevCBState := result.CircuitState
@@ -408,7 +516,7 @@ func dispatchWebhook(
 				job.Cooldown,
 			)
 			if cbErr != nil {
-				log.Printf("[warn] gagal record outcome endpoint=%s: %v", job.EndpointID, cbErr)
+				log.Printf("[warn] failed to record outcome endpoint=%s: %v", job.EndpointID, cbErr)
 			} else {
 				result.CircuitState = cbStatus
 				result.CircuitFailure = failures
@@ -460,9 +568,10 @@ func dispatchWebhook(
 		}
 	}
 
-	httpStart := time.Now()
+	httpStart := time.Now().UTC()
 	resp, err := client.Do(req)
-	durationMs := time.Since(httpStart).Milliseconds()
+	httpEnd := time.Now().UTC()
+	durationMs := httpEnd.Sub(httpStart).Milliseconds()
 
 	if err != nil {
 		errCode := classifyNetworkError(err)
@@ -478,6 +587,7 @@ func dispatchWebhook(
 			result.NextAttemptAt = now
 		}
 
+		persistAttempt("error", httpStart, httpEnd, durationMs, nil, errCode, err.Error())
 		recordOutcomeAndAudit(false, errCode, durationMs, action)
 		return result, err
 	}
@@ -489,15 +599,17 @@ func dispatchWebhook(
 	result.HTTPStatus = ptrInt(statusCode)
 
 	if statusCode >= 200 && statusCode < 300 {
-		result.Status = StatusDelivered
+		result.Status = StatusProcessing
 		result.ErrorCode = nil
 		result.NextAttemptAt = now
+		persistAttempt("ok", httpStart, httpEnd, durationMs, result.HTTPStatus, "", "")
 		recordOutcomeAndAudit(true, "", durationMs, "delivery.delivered")
 		return result, nil
 	}
 
 	errCode := fmt.Sprintf("HTTP_%d", statusCode)
 	result.ErrorCode = &errCode
+	errMsg := fmt.Sprintf("delivery failed with status %d", statusCode)
 
 	action := "delivery.failed_dlq"
 	if isRetryable(result.HTTPStatus, errCode) && nextAttempt <= job.MaxRetries {
@@ -509,8 +621,9 @@ func dispatchWebhook(
 		result.NextAttemptAt = now
 	}
 
+	persistAttempt("error", httpStart, httpEnd, durationMs, result.HTTPStatus, errCode, errMsg)
 	recordOutcomeAndAudit(false, errCode, durationMs, action)
-	return result, fmt.Errorf("delivery failed with status %d", statusCode)
+	return result, errors.New(errMsg)
 }
 
 func main() {
@@ -566,7 +679,7 @@ func main() {
 		defer audit.Close(5 * time.Second)
 	}
 
-	res, err := dispatchWebhook(ctx, httpClient, guard, audit, job)
+	res, err := dispatchWebhook(ctx, httpClient, db, guard, audit, job)
 	httpCode := "none"
 	if res.HTTPStatus != nil {
 		httpCode = strconv.Itoa(*res.HTTPStatus)
