@@ -205,3 +205,49 @@ CREATE INDEX IF NOT EXISTS idx_audit_action_occurred
 INSERT INTO public.tenants (id, slug, name, status)
 VALUES ('01950000-0000-7000-8000-000000000123', 'default-tenant', 'Default Tenant', 'active')
 ON CONFLICT (id) DO NOTHING;
+
+
+CREATE OR REPLACE FUNCTION trg_webhook_deliveries_sync_error_fields()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+	v_code text;
+	v_msg  text;
+BEGIN
+	-- Jika transisi ke delivered, bersihkan error lama
+	IF NEW.status = 'delivered' THEN
+		NEW.last_error_code    := NULL;
+		NEW.last_error_message := NULL;
+		RETURN NEW;
+	END IF;
+
+	v_code := NULLIF(BTRIM(NEW.last_error_code), '');
+	v_msg  := NULLIF(BTRIM(NEW.last_error_message), '');
+
+	-- Jika ada error baru, normalisasi whitespace/kosong -> NULL
+	IF v_code IS NOT NULL OR v_msg IS NOT NULL THEN
+		NEW.last_error_code    := LEFT(v_code, 64);
+		NEW.last_error_message := v_msg;
+		RETURN NEW;
+	END IF;
+
+	-- Jika error baru kosong dan status sebelumnya bukan delivered/ok, pertahankan error lama
+	IF OLD.status IS DISTINCT FROM 'delivered' THEN
+		NEW.last_error_code    := OLD.last_error_code;
+		NEW.last_error_message := OLD.last_error_message;
+	ELSE
+		NEW.last_error_code    := NULL;
+		NEW.last_error_message := NULL;
+	END IF;
+
+	RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_webhook_deliveries_sync_error_fields ON webhook_deliveries;
+
+CREATE TRIGGER trg_webhook_deliveries_sync_error_fields
+BEFORE UPDATE ON webhook_deliveries
+FOR EACH ROW
+EXECUTE FUNCTION trg_webhook_deliveries_sync_error_fields();

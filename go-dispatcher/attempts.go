@@ -14,7 +14,7 @@ type DeliveryAttemptRecord struct {
 	DeliveryID         string
 	AttemptNumber      int
 	RequestHeadersJSON string
-	HTTPStatus         *int16
+	HTTPStatus         *int
 	ErrorCode          *string
 	ErrorMessage       *string
 	LatencyMs          *int32
@@ -29,7 +29,7 @@ type DeliveryOutcomeUpdate struct {
 	NextAttemptAt       *time.Time
 	LockedBy            *string
 	LockedUntil         *time.Time
-	LastHTTPStatus      *int16
+	LastHTTPStatus      *int
 	LastErrorCode       *string
 	LastErrorMessage    *string
 	ResponseBodyExcerpt *string
@@ -83,16 +83,22 @@ func recordFailedDeliveryAttempt(
 	const updateDeliveryOutcomeSQL = `
 		UPDATE webhook_deliveries
 		SET
-			status                = $2,
-			attempt_count         = $3,
+			status                = $2::text,
+			attempt_count         = $3::integer,
 			next_attempt_at       = COALESCE($4::timestamptz, next_attempt_at),
-			locked_by             = $5,
+			locked_by             = $5::varchar(128),
 			locked_until          = $6::timestamptz,
-			last_http_status      = $7::smallint,
+			last_http_status      = COALESCE($7::smallint, last_http_status),
 			last_error_code       = $8::varchar(64),
 			last_error_message    = $9::text,
-			response_body_excerpt = $10::text,
-			delivered_at          = COALESCE($11::timestamptz, delivered_at),
+			response_body_excerpt = CASE
+				WHEN NULLIF(BTRIM($10::text), '') IS NOT NULL THEN $10::text
+				ELSE response_body_excerpt
+			END,
+			delivered_at          = CASE
+				WHEN $2::text = 'delivered' THEN COALESCE($11::timestamptz, delivered_at, NOW())
+				ELSE delivered_at
+			END,
 			updated_at            = NOW()
 		WHERE id = $1::uuid
 	`
@@ -138,13 +144,18 @@ func recordFailedDeliveryAttempt(
 		updLastHTTPStatus = *upd.LastHTTPStatus
 	}
 	var updLastErrorCode any
-	if upd.LastErrorCode != nil && *upd.LastErrorCode != "" {
-		updLastErrorCode = *upd.LastErrorCode
+	if upd.Status != "delivered" && upd.LastErrorCode != nil {
+		if v := strings.TrimSpace(*upd.LastErrorCode); v != "" {
+			updLastErrorCode = v
+		}
 	}
 	var updLastErrorMsg any
-	if upd.LastErrorMessage != nil && *upd.LastErrorMessage != "" {
-		updLastErrorMsg = *upd.LastErrorMessage
+	if upd.Status != "delivered" && upd.LastErrorMessage != nil {
+		if v := strings.TrimSpace(*upd.LastErrorMessage); v != "" {
+			updLastErrorMsg = v
+		}
 	}
+
 	var updExcerpt any
 	if upd.ResponseBodyExcerpt != nil {
 		updExcerpt = *upd.ResponseBodyExcerpt

@@ -35,8 +35,9 @@ $pdo = new PDO(
 $guard = new WebhookRedisGuard($redis, env: 'prod');
 
 // Example of inbound input (should be from a validated JSON request body)
-$tenantUuid = '01950000-0000-7000-8000-000000000123';
-$eventId    = '01a2bfff-6002-70b0-a022-d79482dd6f6e'; // The external idempotency key of the sender
+$isService = (isset($_SERVER['HTTP_X_WEBHOOK_TENANT_ID']) && isset($_SERVER['HTTP_X_WEBHOOK_EVENT_ID']));
+$tenantUuid = $_SERVER['HTTP_X_WEBHOOK_TENANT_ID'] ?? '01950000-0000-7000-8000-000000000123';
+$eventId    = $_SERVER['HTTP_X_WEBHOOK_EVENT_ID'] ?? '01a2c301-a739-7bd0-82bd-68b009299388'; // The external idempotency key of the sender
 $eventType  = 'order.paid';
 $payload    = ['event' => $eventType, 'order_id' => 'ORD-9981', 'amount' => 150000];
 $occurredAt = (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format(DateTimeInterface::ATOM);
@@ -162,13 +163,16 @@ try {
 
     $pdo->commit();
 
-    http_response_code(202);
-    echo json_encode([
-        'status'          => 'queued',
-        'event_id'        => $eventId,
-        'outbox_event_id' => $outboxEventId,
-        'deliveries'      => count($endpoints),
-    ], JSON_THROW_ON_ERROR) . PHP_EOL;
+    if(!$isService) {
+        http_response_code(202);
+        echo json_encode([
+            'status'          => 'queued',
+            'event_id'        => $eventId,
+            'outbox_event_id' => $outboxEventId,
+            'deliveries'      => count($endpoints),
+        ], JSON_THROW_ON_ERROR) . PHP_EOL;
+    }
+    
 } catch (Throwable $e) {
     if ($pdo->inTransaction()) {
         $pdo->rollBack();
@@ -179,13 +183,16 @@ try {
         $redis->del([$idemKey]);
     } catch (Throwable) {
         // Ignore Redis cleanup errors so that the main exception is still reported
+        throw($e);
     }
 
-    error_log('[webhook-inbound] failed to persist outbox: ' . $e->getMessage());
+    write_log('[webhook-inbound] failed to persist outbox: ' . $e->getMessage(), 'inbound', 'error');
 
-    http_response_code(500);
-    echo json_encode([
-        'status'  => 'error',
-        'message' => 'Failed to persist webhook event',
-    ]) . PHP_EOL;
+    if(!$isService) {
+        http_response_code(500);
+        echo json_encode([
+            'status'  => 'error',
+            'message' => 'Failed to persist webhook event',
+        ]) . PHP_EOL;
+    }
 }

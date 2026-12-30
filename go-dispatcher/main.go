@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -40,241 +39,6 @@ type jobFileDTO struct {
 	RateLimitRPS     *int             `json:"rate_limit_rps"`
 	FailureThreshold *int             `json:"failure_threshold"`
 	Cooldown         *string          `json:"cooldown"` // example: "30s"
-}
-
-func loadDeliveryJobFromArgs(args []string) (DeliveryJob, bool, error) {
-	fs := flag.NewFlagSet("go-dispatcher", flag.ContinueOnError)
-
-	var (
-		jobFile          = fs.String("job-file", os.Getenv("JOB_FILE"), "Path file JSON definisi DeliveryJob")
-		allowHTTP        = fs.Bool("allow-http", envBool("JOB_ALLOW_HTTP", true), "Izinkan skema http:// (untuk smoke test lokal)")
-		deliveryID       = fs.String("delivery-id", "", "UUID delivery")
-		eventID          = fs.String("event-id", "", "UUID event")
-		tenantID         = fs.String("tenant-id", "", "UUID tenant")
-		endpointID       = fs.String("endpoint-id", "", "UUID endpoint")
-		targetURL        = fs.String("target-url", "", "URL tujuan webhook")
-		payloadRaw       = fs.String("payload-json", "", "JSON payload mentah")
-		timeout          = fs.Duration("timeout", 0, "Timeout HTTP (contoh: 5s)")
-		attemptCount     = fs.Int("attempt-count", -1, "Jumlah attempt saat ini")
-		maxRetries       = fs.Int("max-retries", -1, "Maksimal retry")
-		rateLimitRPS     = fs.Int("rate-limit-rps", 0, "Batas RPS")
-		failureThreshold = fs.Int("failure-threshold", 0, "Ambang gagal circuit breaker")
-		cooldown         = fs.Duration("cooldown", 0, "Durasi cooldown CB (contoh: 30s)")
-	)
-
-	if err := fs.Parse(args); err != nil {
-		return DeliveryJob{}, false, err
-	}
-
-	job := DefaultSmokeJob()
-
-	// 1. Apply JSON file if any
-	if *jobFile != "" {
-		raw, err := os.ReadFile(*jobFile)
-		if err != nil {
-			return DeliveryJob{}, false, fmt.Errorf("gagal baca job-file: %w", err)
-		}
-		var dto jobFileDTO
-		if err := json.Unmarshal(raw, &dto); err != nil {
-			return DeliveryJob{}, false, fmt.Errorf("job-file JSON tidak valid: %w", err)
-		}
-		if err := applyJobDTO(&job, dto); err != nil {
-			return DeliveryJob{}, false, err
-		}
-	}
-
-	// 2. Apply ENV overrides if set
-	if err := applyJobEnv(&job); err != nil {
-		return DeliveryJob{}, false, err
-	}
-
-	// 3. Apply CLI flags that are explicitly set
-	visited := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
-
-	if visited["delivery-id"] {
-		job.DeliveryID = *deliveryID
-	}
-	if visited["event-id"] {
-		job.EventID = *eventID
-	}
-	if visited["tenant-id"] {
-		job.TenantID = *tenantID
-	}
-	if visited["endpoint-id"] {
-		job.EndpointID = *endpointID
-	}
-	if visited["target-url"] {
-		job.TargetURL = *targetURL
-	}
-	if visited["payload-json"] {
-		job.PayloadJSON = json.RawMessage(*payloadRaw)
-	}
-	if visited["timeout"] {
-		job.Timeout = *timeout
-	}
-	if visited["attempt-count"] {
-		job.AttemptCount = *attemptCount
-	}
-	if visited["max-retries"] {
-		job.MaxRetries = *maxRetries
-	}
-	if visited["rate-limit-rps"] {
-		job.RateLimitRPS = *rateLimitRPS
-	}
-	if visited["failure-threshold"] {
-		job.FailureThreshold = *failureThreshold
-	}
-	if visited["cooldown"] {
-		job.Cooldown = *cooldown
-	}
-
-	if err := job.Validate(*allowHTTP); err != nil {
-		return DeliveryJob{}, false, err
-	}
-
-	return job, *allowHTTP, nil
-}
-
-func applyJobDTO(job *DeliveryJob, dto jobFileDTO) error {
-	if dto.DeliveryID != nil {
-		job.DeliveryID = *dto.DeliveryID
-	}
-	if dto.EventID != nil {
-		job.EventID = *dto.EventID
-	}
-	if dto.TenantID != nil {
-		job.TenantID = *dto.TenantID
-	}
-	if dto.EndpointID != nil {
-		job.EndpointID = *dto.EndpointID
-	}
-	if dto.TargetURL != nil {
-		job.TargetURL = *dto.TargetURL
-	}
-	if dto.PayloadJSON != nil {
-		job.PayloadJSON = *dto.PayloadJSON
-	}
-	if dto.Timeout != nil {
-		d, err := time.ParseDuration(*dto.Timeout)
-		if err != nil {
-			return fmt.Errorf("job-file timeout tidak valid: %w", err)
-		}
-		job.Timeout = d
-	}
-	if dto.AttemptCount != nil {
-		job.AttemptCount = *dto.AttemptCount
-	}
-	if dto.MaxRetries != nil {
-		job.MaxRetries = *dto.MaxRetries
-	}
-	if dto.RateLimitRPS != nil {
-		job.RateLimitRPS = *dto.RateLimitRPS
-	}
-	if dto.FailureThreshold != nil {
-		job.FailureThreshold = *dto.FailureThreshold
-	}
-	if dto.Cooldown != nil {
-		d, err := time.ParseDuration(*dto.Cooldown)
-		if err != nil {
-			return fmt.Errorf("job-file cooldown tidak valid: %w", err)
-		}
-		job.Cooldown = d
-	}
-	return nil
-}
-
-func applyJobEnv(job *DeliveryJob) error {
-	if v := os.Getenv("JOB_DELIVERY_ID"); v != "" {
-		job.DeliveryID = v
-	}
-	if v := os.Getenv("JOB_EVENT_ID"); v != "" {
-		job.EventID = v
-	}
-	if v := os.Getenv("JOB_TENANT_ID"); v != "" {
-		job.TenantID = v
-	}
-	if v := os.Getenv("JOB_ENDPOINT_ID"); v != "" {
-		job.EndpointID = v
-	}
-	if v := os.Getenv("JOB_TARGET_URL"); v != "" {
-		job.TargetURL = v
-	}
-	if v := os.Getenv("JOB_PAYLOAD_JSON"); v != "" {
-		job.PayloadJSON = json.RawMessage(v)
-	}
-	if v := os.Getenv("JOB_TIMEOUT"); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("JOB_TIMEOUT tidak valid: %w", err)
-		}
-		job.Timeout = d
-	}
-	if v := os.Getenv("JOB_COOLDOWN"); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("JOB_COOLDOWN tidak valid: %w", err)
-		}
-		job.Cooldown = d
-	}
-
-	parseIntEnv := func(key string, target *int) error {
-		v := os.Getenv(key)
-		if v == "" {
-			return nil
-		}
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			return fmt.Errorf("%s harus integer: %w", key, err)
-		}
-		*target = n
-		return nil
-	}
-
-	if err := parseIntEnv("JOB_ATTEMPT_COUNT", &job.AttemptCount); err != nil {
-		return err
-	}
-	if err := parseIntEnv("JOB_MAX_RETRIES", &job.MaxRetries); err != nil {
-		return err
-	}
-	if err := parseIntEnv("JOB_RATE_LIMIT_RPS", &job.RateLimitRPS); err != nil {
-		return err
-	}
-	if err := parseIntEnv("JOB_FAILURE_THRESHOLD", &job.FailureThreshold); err != nil {
-		return err
-	}
-	return nil
-}
-
-func envBool(key string, fallback bool) bool {
-	v := os.Getenv(key)
-	if v == "" {
-		return fallback
-	}
-	b, err := strconv.ParseBool(v)
-	if err != nil {
-		return fallback
-	}
-	return b
-}
-
-func envOrDefault(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return fallback
-}
-
-func envIntOrDefault(key string, fallback int) int {
-	v := strings.TrimSpace(os.Getenv(key))
-	if v == "" {
-		return fallback
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil {
-		return fallback
-	}
-	return n
 }
 
 func newHTTPClientForJob(job DeliveryJob, allowHTTP bool) *http.Client {
@@ -339,6 +103,43 @@ func payloadToPtr(raw json.RawMessage) *string {
 	}
 	s := string(raw)
 	return &s
+}
+
+type webhookAckResponse struct {
+	Received   bool   `json:"received"`
+	Mode       string `json:"mode"`
+	Hit        int    `json:"hit"`
+	DeliveryID string `json:"delivery_id"`
+	EventID    string `json:"event_id"`
+	Status     int    `json:"status"`
+}
+
+func parseWebhookHit(body []byte) (hit int, ok bool) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return 0, false
+	}
+
+	var respJSON webhookAckResponse
+	if err := json.Unmarshal(body, &respJSON); err == nil {
+		return respJSON.Hit, true
+	}
+
+	// Fallback jika beberapa endpoint mengirim tipe angka berbeda (mis. float64/int64)
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return 0, false
+	}
+	if v, exists := raw["hit"]; exists {
+		switch n := v.(type) {
+		case float64:
+			return int(n), true
+		case int:
+			return n, true
+		case int64:
+			return int(n), true
+		}
+	}
+	return 0, false
 }
 
 func dispatchWebhook(
@@ -432,9 +233,13 @@ func dispatchWebhook(
 	if job.EventID != "" {
 		req.Header.Set("X-Webhook-Event-Id", job.EventID)
 	}
+	if job.TenantID != "" {
+		req.Header.Set("X-Webhook-Tenant-Id", job.TenantID)
+	}
 	requestHeadersJSON := serializeRequestHeaders(req.Header)
 
 	persistAttempt := func(
+		AttemptCount int,
 		outcome string,
 		startedAt time.Time,
 		finishedAt time.Time,
@@ -447,10 +252,10 @@ func dispatchWebhook(
 			return
 		}
 
-		var status16 *int16
+		var statusInt *int
 		if httpStatus != nil {
-			v := int16(*httpStatus)
-			status16 = &v
+			v := int(*httpStatus)
+			statusInt = &v
 		}
 
 		var codePtr *string
@@ -473,9 +278,9 @@ func dispatchWebhook(
 		rec := DeliveryAttemptRecord{
 			ID:                 newUUIDv7(),
 			DeliveryID:         job.DeliveryID,
-			AttemptNumber:      result.AttemptCount,
+			AttemptNumber:      AttemptCount,
 			RequestHeadersJSON: requestHeadersJSON,
-			HTTPStatus:         status16,
+			HTTPStatus:         statusInt,
 			ErrorCode:          codePtr,
 			ErrorMessage:       msgPtr,
 			LatencyMs:          &latency,
@@ -486,11 +291,11 @@ func dispatchWebhook(
 		upd := DeliveryOutcomeUpdate{
 			DeliveryID:          job.DeliveryID,
 			Status:              result.Status,
-			AttemptCount:        result.AttemptCount,
+			AttemptCount:        AttemptCount,
 			NextAttemptAt:       &result.NextAttemptAt,
 			LockedBy:            &job.TenantID,
 			LockedUntil:         nil,
-			LastHTTPStatus:      status16,
+			LastHTTPStatus:      statusInt,
 			LastErrorCode:       codePtr,
 			LastErrorMessage:    msgPtr,
 			ResponseBodyExcerpt: payloadToPtr(job.PayloadJSON),
@@ -503,7 +308,7 @@ func dispatchWebhook(
 		}
 	}
 
-	recordOutcomeAndAudit := func(success bool, errCode string, durationMs int64, action string) {
+	recordOutcomeAndAudit := func(AttemptCount int, success bool, errCode string, durationMs int64, action string) {
 		prevCBState := result.CircuitState
 		statusStr := string(result.Status)
 
@@ -539,7 +344,7 @@ func dispatchWebhook(
 			ErrorCode:  result.ErrorCode,
 			DurationMs: durationMs,
 			Metadata: map[string]any{
-				"attempt":         result.AttemptCount,
+				"attempt":         AttemptCount,
 				"circuit_state":   result.CircuitState,
 				"circuit_failure": result.CircuitFailure,
 				"source":          "go-dispatcher",
@@ -587,23 +392,33 @@ func dispatchWebhook(
 			result.NextAttemptAt = now
 		}
 
-		persistAttempt("error", httpStart, httpEnd, durationMs, nil, errCode, err.Error())
-		recordOutcomeAndAudit(false, errCode, durationMs, action)
+		persistAttempt(result.AttemptCount, "error", httpStart, httpEnd, durationMs, nil, errCode, err.Error())
+		recordOutcomeAndAudit(result.AttemptCount, false, errCode, durationMs, action)
 		return result, err
 	}
 
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
 	statusCode := resp.StatusCode
 	result.HTTPStatus = ptrInt(statusCode)
+
+	var hit int
+	var hasHit bool
+	if readErr == nil {
+		hit, hasHit = parseWebhookHit(bodyBytes)
+	}
+	if hasHit {
+		result.AttemptCount = hit
+		log.Printf("[info] delivery=%s status=%d hit=%d", job.DeliveryID, statusCode, hit)
+	}
 
 	if statusCode >= 200 && statusCode < 300 {
 		result.Status = StatusProcessing
 		result.ErrorCode = nil
 		result.NextAttemptAt = now
-		persistAttempt("ok", httpStart, httpEnd, durationMs, result.HTTPStatus, "", "")
-		recordOutcomeAndAudit(true, "", durationMs, "delivery.delivered")
+		persistAttempt(result.AttemptCount, "ok", httpStart, httpEnd, durationMs, result.HTTPStatus, "", "")
+		recordOutcomeAndAudit(result.AttemptCount, true, "", durationMs, "delivery.delivered")
 		return result, nil
 	}
 
@@ -621,8 +436,8 @@ func dispatchWebhook(
 		result.NextAttemptAt = now
 	}
 
-	persistAttempt("error", httpStart, httpEnd, durationMs, result.HTTPStatus, errCode, errMsg)
-	recordOutcomeAndAudit(false, errCode, durationMs, action)
+	persistAttempt(result.AttemptCount, "error", httpStart, httpEnd, durationMs, result.HTTPStatus, errCode, errMsg)
+	recordOutcomeAndAudit(result.AttemptCount, false, errCode, durationMs, action)
 	return result, errors.New(errMsg)
 }
 

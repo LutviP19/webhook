@@ -49,7 +49,7 @@ if (!function_exists("write_log")) {
     function write_log(mixed $message, ?string $moduleName = "", ?string $level = "info", ?string $file = null)
     {
         // Specify the log folder path
-        $logDir = normalize_path(APPPATH);
+        $logDir = normalize_path(APPPATH . "webhook-test/tmp/logs/");
 
         $fileName = $file ?? "app_" . str_replace(" ", "_", $level) . ".log";
         $logFile = $logDir . $fileName;
