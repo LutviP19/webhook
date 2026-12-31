@@ -6,7 +6,8 @@
   "target_url": "http://127.0.0.1:18080/webhook-test",
   "payload_json": {
     "event": "order.paid",
-    "amount": 150000
+    "amount": 150000,
+    "order_id": "ORD-9981"
   },
   "timeout": "5s",
   "attempt_count": 0,

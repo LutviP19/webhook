@@ -26,21 +26,6 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-type jobFileDTO struct {
-	DeliveryID       *string          `json:"delivery_id"`
-	EventID          *string          `json:"event_id"`
-	TenantID         *string          `json:"tenant_id"`
-	EndpointID       *string          `json:"endpoint_id"`
-	TargetURL        *string          `json:"target_url"`
-	PayloadJSON      *json.RawMessage `json:"payload_json"`
-	Timeout          *string          `json:"timeout"` // example: "5s"
-	AttemptCount     *int             `json:"attempt_count"`
-	MaxRetries       *int             `json:"max_retries"`
-	RateLimitRPS     *int             `json:"rate_limit_rps"`
-	FailureThreshold *int             `json:"failure_threshold"`
-	Cooldown         *string          `json:"cooldown"` // example: "30s"
-}
-
 func newHTTPClientForJob(job DeliveryJob, allowHTTP bool) *http.Client {
 	client := newHTTPClient()
 	if job.Timeout > 0 {
